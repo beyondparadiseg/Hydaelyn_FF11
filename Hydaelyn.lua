@@ -1,0 +1,4189 @@
+_addon.name = 'Hydaelyn'
+_addon.author = 'Rain'
+_addon.version = '3.0.1'
+_addon.commands = {'hydaelyn', 'hy', 'tb'}
+
+-- FFXIV-style hotbars, Tab targeting and cast bar for Windower 4.
+--   Keys are set in data/keys.lua (1-0 = row 1, Shift = row 2, Ctrl = row 3, Alt = row 4).
+--   Tab / Shift+Tab = next / previous enemy, in front of you first.
+--   Bars switch by job: data/jobs/RDM_WHM.lua, RDM.lua, or data/bars.lua.
+--   Target bar shows HP, claim, distance, what the mob is readying, its debuffs and buffs.
+--   Everything hides while zoning and during cutscenes.
+--   Job gauge with SP ready, cooldown list, enemy cast bar and damage numbers.
+--   //hy edit opens the in-game editor. //hy help lists commands.
+
+require('tables')
+require('strings')
+local texts   = require('texts')
+local images  = require('images')
+local packets = require('packets')
+local config  = require('config')
+local res     = require('resources')
+
+-- fixed values live in one table (Lua allows only 200 top-level locals)
+local C = {}
+
+C.MAX_BARS = 10   -- bars of actions per job file
+C.MAX_ROWS = 5    -- bars that can be on screen at once
+
+local defaults = {
+    pos     = {x = 400, y = 700},   -- old setting, used to seed bar 1
+    bar1    = {x = 400, y = 700},
+    bar2    = {x = 400, y = 652},
+    bar3    = {x = 400, y = 604},
+    bar4    = {x = 400, y = 556},
+    bar5    = {x = 400, y = 508},
+    row1 = 1, row2 = 2, row3 = 3, row4 = 4, row5 = 5,  -- which bar each row shows
+    shown   = 1,      -- how many rows are on screen (1-5)
+    locked  = false,  -- true hides the drag grips
+    moved_v14 = false,
+    icons   = true,   -- false = text buttons
+    icon_size = 40,
+    names   = true,   -- short name under each icon
+    name_size = 9,    -- font size of the names
+    game_icons = true, -- use FFXI's own status/item icons when it can
+    spacing = 78,     -- pixels between text buttons
+    range   = 25,     -- max tab-target distance (yalms)
+    tab_mode = 'front',  -- 'front' = only enemies in front of you (nearest first), 'nearest' = anywhere
+    front_angle = 50,    -- degrees each side of where you face that count as "in view"
+    cooldowns = true, -- dark icon + seconds while recasting
+    dim     = true,   -- gray out when you can't use it, red when out of range
+    reminders = true, -- glow when a self buff on the bar is missing
+    castbar = true,
+    cast    = {x = 560, y = 560},
+    cast_w  = 260,
+    target  = true,   -- FFXIV-style target bar
+    esc_clear = true, -- Escape also drops targets that Tab picked
+    tab_unlock = true, -- release the lock-on that Tab's targeting can turn on
+    tgt     = {x = 760, y = 70},
+    tgt_w   = 300,
+    editor  = {x = 60, y = 150},
+    options = {x = 480, y = 150},
+    items   = {x = 520, y = 150},  -- item search window
+    queue   = true,   -- press during a cast: fires when the cast ends
+    queue_delay = 2.5, -- seconds after the cast before the queued action goes
+    ws_helper = true, -- WS glow at 1000 TP, cyan glow for skillchain partners
+    enemy_list = true,
+    enemy   = {x = 1150, y = 200},
+    focus_bar = true,
+    hide_my_name = false, -- uses the Nameless addon (installed separately)
+    smart_heal = true, -- party-cursor heals/buffs go to your party target, else you (like FFXIV)
+    focus   = {x = 760, y = 175},
+    job_gauge = true, -- small job gauge + SP (1-hour) ready, like FFXIV's job gauges and Limit Break
+    gauge   = {x = 150, y = 520},
+    cd_list = true,   -- list of everything on recast
+    cdlist  = {x = 1150, y = 520},
+    flytext = true,   -- floating damage and heal numbers
+    mob_castbar = true, -- progress bar under the target bar when a mob casts or readies a move
+    combat_fade = true, -- hotbars go see-through out of combat
+    fade_alpha = 30,    -- how visible faded hotbars are (percent)
+    macro_wait = 2,   -- seconds between actions when the editor builds a macro
+    effects = {x = 0, y = 0, own = false}, -- debuff/buff icons: own = moved away from the target bar
+}
+local settings = config.load(defaults)
+
+C.SLOTS = 10
+C.DIK_LSHIFT, C.DIK_RSHIFT = 42, 54
+C.DIK_LCTRL,  C.DIK_RCTRL = 29, 157
+C.DIK_LALT,   C.DIK_RALT = 56, 184
+
+local shift, ctrl, alt = false, false, false
+local held = {}
+local bars = {}
+local rows = {}       -- rows[r] = {grip, slots, icons, frames, glows, cds, names}
+local visible = false
+local tip = nil       -- tooltip box
+local apply_visible   -- shows or hides everything; defined with show/hide below
+local wall = {t = 0}  -- seconds since load, advanced by the main loop
+local qstate = {casting = false, cmd = nil, b = nil, i = nil}   -- action queue
+local resonance = {}  -- resonance[mob id] = {props = {...}, at = wall.t}, for skillchains
+local item_counts = {} -- item_counts[item id] = how many you carry
+local hide_user = false -- hide-UI key
+local focus_id = nil  -- focus target's mob id
+local typing = nil    -- 'editor' or 'options' while you type in a search box
+
+local function copy(t)
+    local r = {}
+    for k, v in pairs(t) do r[k] = type(v) == 'table' and copy(v) or v end
+    return r
+end
+
+local base_style = {
+    pos   = {x = 0, y = 0},
+    bg    = {alpha = 180, red = 20, green = 22, blue = 32},
+    text  = {size = 10, font = 'Consolas', red = 255, green = 255, blue = 255,
+             stroke = {width = 1, alpha = 200}},
+    padding = 6,
+    flags = {draggable = false},
+}
+
+local function new_box(str, pad)
+    local s = copy(base_style)
+    if pad then s.padding = pad end
+    return texts.new(str or '', s)
+end
+
+local function msg(s) windower.add_to_chat(207, '[Hydaelyn] ' .. s) end
+
+---------------------------------------------------------------- bars files
+-- Lookup order (first file found wins):
+--   data/<Character>/<MAIN>_<SUB>.lua
+--   data/<Character>/<MAIN>.lua
+--   data/jobs/<MAIN>_<SUB>.lua
+--   data/jobs/<MAIN>.lua
+--   data/bars.lua
+C.DATA = windower.addon_path .. 'data/'
+local job = {main = nil, sub = nil, name = nil}
+local active_file = nil
+
+local function short(path) return path:sub(#windower.addon_path + 1) end
+
+local function update_job_from_player()
+    local p = windower.ffxi.get_player()
+    if not p then return end
+    job.name = p.name
+    job.main = p.main_job
+    job.sub  = p.sub_job
+end
+
+local function job_tag()
+    if not job.main then return nil end
+    return job.sub and (job.main .. '_' .. job.sub) or job.main
+end
+
+local function candidates()
+    local list = {}
+    local m, s, n = job.main, job.sub, job.name
+    if m then
+        if n then
+            if s then list[#list + 1] = C.DATA .. n .. '/' .. m .. '_' .. s .. '.lua' end
+            list[#list + 1] = C.DATA .. n .. '/' .. m .. '.lua'
+        end
+        if s then list[#list + 1] = C.DATA .. 'jobs/' .. m .. '_' .. s .. '.lua' end
+        list[#list + 1] = C.DATA .. 'jobs/' .. m .. '.lua'
+    end
+    list[#list + 1] = C.DATA .. 'bars.lua'
+    return list
+end
+
+local function load_bars(quiet)
+    for _, path in ipairs(candidates()) do
+        if windower.file_exists(path) then
+            local fn, err = loadfile(path)
+            if not fn then msg('Could not read ' .. short(path) .. ': ' .. tostring(err)) return end
+            local ok, result = pcall(fn)
+            if ok and type(result) == 'table' then
+                bars = result
+                if active_file ~= path and not quiet then msg('Using ' .. short(path)) end
+                active_file = path
+            else
+                msg('Error in ' .. short(path) .. ': ' .. tostring(result))
+            end
+            return
+        end
+    end
+    bars = {}
+    msg('No bars file found.')
+end
+
+local function lua_str(s)
+    return "'" .. tostring(s):gsub('\\', '\\\\'):gsub("'", "\\'") .. "'"
+end
+
+local function serialize(b)
+    local names = {'1-0', 'Shift + 1-0', 'Ctrl + 1-0'}
+    local L = {'-- Hydaelyn bars for ' .. (job_tag() or '?') .. ' (saved by the editor)',
+               '-- Edit here or with //hy edit, then //hy reload', 'return {'}
+    local top = 3
+    for bi = 1, C.MAX_BARS do
+        for _, sl in ipairs(b[bi] or {}) do if sl and sl.cmd then top = math.max(top, bi) end end
+    end
+    for bi = 1, top do
+        L[#L + 1] = '    -- Bar ' .. bi .. (names[bi] and (': ' .. names[bi]) or '')
+        L[#L + 1] = '    {'
+        local bar = b[bi] or {}
+        for i = 1, C.SLOTS do
+            local s = bar[i]
+            if s and s.cmd then
+                L[#L + 1] = '        {label = ' .. lua_str(s.label or '') .. ', cmd = ' .. lua_str(s.cmd) ..
+                    (s.icon and (', icon = ' .. lua_str(s.icon)) or '') .. '},'
+            else
+                L[#L + 1] = '        {},'
+            end
+        end
+        L[#L + 1] = '    },'
+    end
+    L[#L + 1] = '}'
+    return table.concat(L, '\n') .. '\n'
+end
+
+-- Where edits are saved: the file in use, unless that is the shared
+-- default, in which case a new data/jobs/<MAIN>.lua is made.
+local function save_target()
+    if active_file and active_file ~= C.DATA .. 'bars.lua' then return active_file end
+    if not job.main then return nil end
+    return C.DATA .. 'jobs/' .. job.main .. '.lua'
+end
+
+function C.bar_name(b) return tostring(b) end
+
+local function save_bars()
+    local path = save_target()
+    if not path then msg('Log in first.') return false end
+    local dir = path:match('^(.*/)')
+    if dir and not windower.dir_exists(dir) then windower.create_dir(dir) end
+    local f = io.open(path, 'w')
+    if not f then msg('Could not write ' .. short(path)) return false end
+    f:write(serialize(bars))
+    f:close()
+    if active_file ~= path then msg('Saved to ' .. short(path)) end
+    active_file = path
+    return true
+end
+
+-- //hy new [char]  copies the current bars into a new file for this job
+local function new_job_file(for_char)
+    local tag = job_tag()
+    if not tag then msg('Log in first.') return end
+    local dir = for_char and (C.DATA .. job.name .. '/') or (C.DATA .. 'jobs/')
+    local path = dir .. tag .. '.lua'
+    if windower.file_exists(path) then msg(short(path) .. ' already exists.') return end
+    if not windower.dir_exists(dir) then windower.create_dir(dir) end
+    local out = io.open(path, 'w')
+    if not out then msg('Could not write ' .. short(path)) return end
+    out:write(serialize(bars))
+    out:close()
+    msg('Made ' .. short(path) .. '. Edit it, then //hy reload')
+    load_bars()
+end
+
+---------------------------------------------------------------- editor state
+local editor = {
+    open     = false,
+    cat      = 'All',
+    filter   = nil,
+    scroll   = 0,
+    list     = {},       -- {name, label, cmd, kind, level}
+    selected = nil,      -- index into list
+}
+
+
+---------------------------------------------------------------- rows and pages
+local function bar_pos(r) return settings['bar' .. r] end
+
+local function shown_count()
+    local n = tonumber(settings.shown) or 1
+    if n < 1 then n = 1 elseif n > C.MAX_ROWS then n = C.MAX_ROWS end
+    return n
+end
+
+-- the bar a row shows when no modifier is held (its "page")
+local function row_base(r)
+    local b = tonumber(settings['row' .. r]) or r
+    if b < 1 or b > C.MAX_BARS then b = r end
+    return b
+end
+
+-- row whose bar shows while a modifier is held: Shift = 2, Ctrl = 3, Alt = 4
+local function modifier_row()
+    if ctrl then return 3 elseif shift then return 2 elseif alt then return 4 end
+end
+
+-- Which bar a row on screen is showing right now.
+local function row_bar(r)
+    if r == 1 and not editor.open then
+        local m = modifier_row()
+        if m and m > shown_count() then return row_base(m) end
+    end
+    return row_base(r)
+end
+
+local function ensure_bar(b)
+    bars[b] = bars[b] or {}
+    for i = 1, C.SLOTS do bars[b][i] = bars[b][i] or {} end
+end
+
+---------------------------------------------------------------- icons
+-- Order: custom PNG > FFXI's own icon (status / item) > built-in drawn icon.
+C.ICON_DIR = windower.addon_path .. 'icons/'
+C.GAME_DIR = C.ICON_DIR .. 'ffxi/'
+C.ELEMENT_ICON = {[0]='fire', [1]='ice', [2]='wind', [3]='earth',
+                      [4]='thunder', [5]='water', [6]='light', [7]='dark'}
+C.SKILL_ICON = {[32]='light', [33]='cure', [34]='enhance', [35]='enfeeble', [37]='dark'}
+local icon_cache = {}
+local res_cache = {}
+
+local function find_res(kind, name)
+    local key = kind .. '|' .. name
+    if res_cache[key] ~= nil then return res_cache[key] or nil end
+    for _, v in pairs(res[kind]) do
+        if v.en == name then res_cache[key] = v return v end
+    end
+    res_cache[key] = false
+end
+
+-- FFXI icon reader: uses the icon_extractor.lua that ships with
+-- equipviewer (or Buffed) on this PC. It reads the game's own DAT files.
+local extractor = nil
+local extractor_tried = false
+local function get_extractor()
+    if extractor_tried then return extractor end
+    extractor_tried = true
+    local base = windower.windower_path .. 'addons/'
+    for _, rel in ipairs({'equipviewer/icon_extractor.lua', 'Buffed/icon_extractor.lua',
+                          'buffed/icon_extractor.lua', 'libs/icon_extractor.lua'}) do
+        local path = base .. rel
+        if windower.file_exists(path) then
+            local ok, lib = pcall(dofile, path)
+            if ok and type(lib) == 'table' and lib.buff_by_id then
+                extractor = lib
+                return lib
+            end
+        end
+    end
+    msg('FFXI icons: no icon reader found. Install equipviewer in the Windower launcher (it does not need to be loaded).')
+    return nil
+end
+
+local queue, queued, working = {}, {}, false
+local refresh -- set later
+
+local function run_queue()
+    if working then return end
+    working = true
+    coroutine.schedule(function()
+        local lib = get_extractor()
+        if lib and not windower.dir_exists(C.GAME_DIR) then windower.create_dir(C.GAME_DIR) end
+        while #queue > 0 do
+            local job_ = table.remove(queue, 1)
+            if lib and not windower.file_exists(job_.path) then
+                -- called directly (not in pcall): the reader yields while it writes
+                working = false
+                if job_.kind == 'buff' then lib.buff_by_id(job_.id, job_.path)
+                else lib.item_by_id(job_.id, job_.path) end
+                working = true
+            end
+        end
+        working = false
+        icon_cache = {}
+        if refresh then refresh() end
+    end, 0)
+end
+
+-- returns a path if the FFXI icon is ready, else queues it and returns nil
+local function game_icon(kind, id)
+    if not settings.game_icons or not id then return nil end
+    local path = C.GAME_DIR .. kind .. '_' .. id .. '.bmp'
+    if windower.file_exists(path) then return path end
+    if not queued[path] then
+        queued[path] = true
+        queue[#queue + 1] = {kind = kind, id = id, path = path}
+        run_queue()
+    end
+    return nil
+end
+
+-- icons/custom/map.lua lets any file name be used:  return { ['Cure IV'] = 'my_cure.png' }
+local icon_map = nil
+local function load_icon_map()
+    icon_map = {}
+    local path = C.ICON_DIR .. 'custom/map.lua'
+    if not windower.file_exists(path) then return end
+    local fn = loadfile(path)
+    local ok, t = false, nil
+    if fn then ok, t = pcall(fn) end
+    if ok and type(t) == 'table' then
+        for k, v in pairs(t) do icon_map[tostring(k):lower()] = v end
+    else
+        msg('Could not read icons/custom/map.lua')
+    end
+end
+
+-- "Cure IV" -> "Cure", "Curaga II" -> "Curaga", "Refresh 2" -> "Refresh"
+local function base_name(name)
+    local b = name:gsub('%s+[IVX]+$', ''):gsub('%s+%d+$', '')
+    return b
+end
+
+local function custom_icon(name)
+    if not icon_map then load_icon_map() end
+    local dir = C.ICON_DIR .. 'custom/'
+    for _, key in ipairs({name, base_name(name)}) do
+        local f = icon_map[key:lower()]
+        if f and windower.file_exists(dir .. f) then return dir .. f end
+    end
+    for _, key in ipairs({name, base_name(name)}) do
+        for _, ext in ipairs({'.png', '.bmp'}) do
+            if windower.file_exists(dir .. key .. ext) then return dir .. key .. ext end
+        end
+    end
+    return nil
+end
+
+local function icon_for(slot)
+    if not slot or not slot.cmd then return C.ICON_DIR .. 'empty.png' end
+    local cmd = slot.cmd
+    local ckey = cmd .. '|' .. (slot.icon or '')
+    if icon_cache[ckey] then return icon_cache[ckey] end
+    local path
+
+    -- 1. icon = 'file.png' in the bars file
+    if slot.icon then
+        if windower.file_exists(C.ICON_DIR .. 'custom/' .. slot.icon) then path = C.ICON_DIR .. 'custom/' .. slot.icon
+        elseif windower.file_exists(C.ICON_DIR .. slot.icon) then path = C.ICON_DIR .. slot.icon end
+    end
+
+    -- 2. icons/custom: map.lua, then <Name>.png, then <Name without tier>.png
+    local name = cmd:match('"(.-)"')
+    if not path and name then path = custom_icon(name) end
+
+    -- 3. FFXI's own icon, then 4. built-in drawn icon
+    if not path then
+        local kind = 'basic'
+        if name then
+            local sp = find_res('spells', name)
+            if sp then
+                path = game_icon('buff', sp.status)
+                if sp.type == 'Trust' then kind = 'trust'
+                elseif C.SKILL_ICON[sp.skill] then kind = C.SKILL_ICON[sp.skill]
+                else kind = C.ELEMENT_ICON[sp.element] or (sp.type == 'BlackMagic' and 'dark' or 'light') end
+            else
+                local ja = find_res('job_abilities', name)
+                if ja then
+                    path = game_icon('buff', ja.status)
+                    kind = (ja.prefix == '/pet') and 'pet' or 'ability'
+                elseif find_res('weapon_skills', name) then
+                    kind = 'ws'
+                elseif cmd:find('^/item') or cmd:find('^/equip') then
+                    local it = find_res('items', name)
+                    path = it and game_icon('item', it.id)
+                end
+            end
+        elseif cmd:find('^/heal') then kind = 'heal'
+        elseif cmd:find('^//gs equip') or cmd:find('^/equipset') or cmd:find('^/lockstyle') then kind = 'gear'
+        end
+        path = path or (C.ICON_DIR .. kind .. '.png')
+    end
+    -- only cache final answers, not ones still waiting on the FFXI icon
+    if not queued[path] then icon_cache[ckey] = path end
+    return path
+end
+
+---------------------------------------------------------------- key bindings (data/keys.lua)
+C.DIK_NAME = {
+    [2]='1', [3]='2', [4]='3', [5]='4', [6]='5', [7]='6', [8]='7', [9]='8', [10]='9', [11]='0',
+    [12]='minus', [13]='equals', [15]='tab',
+    [16]='q', [17]='w', [18]='e', [19]='r', [20]='t', [21]='y', [22]='u', [23]='i', [24]='o', [25]='p',
+    [26]='[', [27]=']', [30]='a', [31]='s', [32]='d', [33]='f', [34]='g', [35]='h', [36]='j', [37]='k',
+    [38]='l', [39]=';', [40]="'", [41]='`', [43]='\\', [44]='z', [45]='x', [46]='c', [47]='v', [48]='b',
+    [49]='n', [50]='m', [51]=',', [52]='.', [53]='/',
+    [59]='f1', [60]='f2', [61]='f3', [62]='f4', [63]='f5', [64]='f6', [65]='f7', [66]='f8',
+    [67]='f9', [68]='f10', [87]='f11', [88]='f12',
+    [71]='num7', [72]='num8', [73]='num9', [75]='num4', [76]='num5', [77]='num6',
+    [79]='num1', [80]='num2', [81]='num3', [82]='num0',
+    [70]='scrolllock', [199]='home', [201]='pageup', [207]='end', [209]='pagedown', [210]='insert', [211]='delete',
+}
+
+C.KEYS_PATH = C.DATA .. 'keys.lua'
+local keymap = {}           -- 'shift+1' -> action table
+local key_of_row = {}       -- key_of_row[r][i] = 'shift+1'
+local key_of_bar = {}       -- key_of_bar[b][i] = 'q'
+
+local function default_keys_text()
+    local L = {
+        '-- Hydaelyn key bindings. Edit, save, then //hy reload',
+        '-- Keys: 1-0, a-z, f1-f12, tab, minus, equals, pageup, pagedown, home, end,',
+        '--       insert, delete, num0-num9, [ ] ; \' ` , . /',
+        "-- Put ctrl+, alt+ or shift+ in front: 'shift+1', 'ctrl+alt+q'",
+        '-- What a key can do:',
+        "--   'row 1 slot 3'  = slot 3 of whatever bar row 1 is showing",
+        "--   'bar 6 slot 2'  = slot 2 of bar 6, always",
+        "--   'target next' / 'target prev' / 'target clear' (drops your target, same as Escape)",
+        "--   'page up' / 'page down'  = flip row 1 to the next / previous bar",
+        "--   'editor'  = open or close the Hydaelyn editor",
+        "--   'options' = open or close the Hydaelyn options window",
+        "--   'focus' = make your target the focus target (again to clear), 'focus target' = target it",
+        "--   'hide ui' = hide or show all Hydaelyn windows",
+        "--   '/ja \"Provoke\" <t>'  = any game command,  '//hy edit' = any Windower command",
+        '-- Letters stop working for typing only while chat is closed.',
+        '-- If you move with WASD in FFXI, do not bind w a s d.',
+        'return {',
+    }
+    local keys = {'1','2','3','4','5','6','7','8','9','0'}
+    for r, mod in ipairs({'', 'shift+', 'ctrl+', 'alt+'}) do
+        for i, k in ipairs(keys) do
+            L[#L + 1] = string.format("    [%-10s] = 'row %d slot %d',", "'" .. mod .. k .. "'", r, i)
+        end
+    end
+    L[#L + 1] = "    ['tab']       = 'target next',"
+    L[#L + 1] = "    ['shift+tab'] = 'target prev',"
+    L[#L + 1] = "    ['pageup']    = 'page up',"
+    L[#L + 1] = "    ['pagedown']  = 'page down',"
+    L[#L + 1] = "    ['u']         = 'editor',"
+    L[#L + 1] = "    ['o']         = 'options',"
+    L[#L + 1] = "    ['f']         = 'focus',"
+    L[#L + 1] = "    ['shift+f']   = 'focus target',"
+    L[#L + 1] = "    ['scrolllock'] = 'hide ui',"
+    L[#L + 1] = '}'
+    return table.concat(L, '\n') .. '\n'
+end
+
+-- 'Shift+Ctrl+Q' -> 'ctrl+shift+q'
+local function norm_combo(s)
+    local mods, key = {}, nil
+    for part in tostring(s):lower():gmatch('[^+]+') do
+        part = part:gsub('^%s+', ''):gsub('%s+$', '')
+        if part == 'ctrl' or part == 'control' then mods.ctrl = true
+        elseif part == 'alt' then mods.alt = true
+        elseif part == 'shift' then mods.shift = true
+        else key = part end
+    end
+    if tostring(s):sub(-2) == '++' then key = '+' end
+    if not key then return nil end
+    return (mods.ctrl and 'ctrl+' or '') .. (mods.alt and 'alt+' or '') .. (mods.shift and 'shift+' or '') .. key
+end
+
+local function parse_action(v)
+    if type(v) ~= 'string' then return nil end
+    local s = v:gsub('^%s+', ''):gsub('%s+$', '')
+    local low = s:lower()
+    local r, i = low:match('^row%s*(%d+)%s+slot%s*(%d+)$')
+    if r then return {kind = 'row', row = tonumber(r), slot = tonumber(i)} end
+    local b, j = low:match('^bar%s*(%d+)%s+slot%s*(%d+)$')
+    if b then return {kind = 'bar', bar = tonumber(b), slot = tonumber(j)} end
+    if low == 'target next' then return {kind = 'target', dir = 1} end
+    if low == 'target prev' or low == 'target previous' then return {kind = 'target', dir = -1} end
+    if low == 'target clear' or low == 'target none' then return {kind = 'untarget'} end
+    if low == 'page up' or low == 'page next' then return {kind = 'page', dir = 1} end
+    if low == 'page down' or low == 'page prev' then return {kind = 'page', dir = -1} end
+    if low == 'editor' or low == 'edit' then return {kind = 'editor'} end
+    if low == 'options' or low == 'settings' then return {kind = 'options'} end
+    if low == 'focus' or low == 'focus set' then return {kind = 'focus'} end
+    if low == 'focus target' or low == 'target focus' then return {kind = 'focustarget'} end
+    if low == 'hide ui' or low == 'hideui' then return {kind = 'hideui'} end
+    if low == 'items' or low == 'item search' then return {kind = 'items'} end
+    if s:sub(1, 1) == '/' then return {kind = 'cmd', cmd = s} end
+    return nil
+end
+
+local function rebuild_key_index()
+    key_of_row, key_of_bar = {}, {}
+    for combo, act in pairs(keymap) do
+        if act.kind == 'row' then
+            key_of_row[act.row] = key_of_row[act.row] or {}
+            if not key_of_row[act.row][act.slot] or #combo < #key_of_row[act.row][act.slot] then
+                key_of_row[act.row][act.slot] = combo
+            end
+        elseif act.kind == 'bar' then
+            key_of_bar[act.bar] = key_of_bar[act.bar] or {}
+            if not key_of_bar[act.bar][act.slot] or #combo < #key_of_bar[act.bar][act.slot] then
+                key_of_bar[act.bar][act.slot] = combo
+            end
+        end
+    end
+end
+
+local function load_keys()
+    if not windower.file_exists(C.KEYS_PATH) then
+        local f = io.open(C.KEYS_PATH, 'w')
+        if f then f:write(default_keys_text()) f:close() end
+    end
+    keymap, key_of_row, key_of_bar = {}, {}, {}
+    local fn, err = loadfile(C.KEYS_PATH)
+    local ok, t = false, nil
+    if fn then ok, t = pcall(fn) end
+    if not ok or type(t) ~= 'table' then
+        msg('Problem in data/keys.lua: ' .. tostring(err or t) .. ' (using no keys)')
+        return
+    end
+    for k, v in pairs(t) do
+        local combo, act = norm_combo(k), parse_action(v)
+        if combo and act then
+            act.src = v
+            keymap[combo] = act
+        elseif combo then
+            msg('keys.lua: did not understand "' .. tostring(v) .. '" for ' .. combo)
+        end
+    end
+    rebuild_key_index()
+end
+
+-- write keymap back to data/keys.lua (used by the Options window)
+local function save_keys()
+    local L = {}
+    for line in default_keys_text():gmatch('[^\n]+') do
+        if line == 'return {' then break end
+        L[#L + 1] = line
+    end
+    L[#L + 1] = 'return {'
+    local combos = {}
+    for combo in pairs(keymap) do combos[#combos + 1] = combo end
+    table.sort(combos, function(a, b)
+        local sa, sb = keymap[a].src:lower(), keymap[b].src:lower()
+        if sa ~= sb then return sa < sb end
+        return a < b
+    end)
+    for _, combo in ipairs(combos) do
+        local src = keymap[combo].src:gsub('\\', '\\\\'):gsub("'", "\\'")
+        local key = combo:gsub('\\', '\\\\'):gsub("'", "\\'")
+        L[#L + 1] = string.format("    [%-12s] = '%s',", "'" .. key .. "'", src)
+    end
+    L[#L + 1] = '}'
+    local f = io.open(C.KEYS_PATH, 'w')
+    if not f then msg('Could not write data/keys.lua') return end
+    f:write(table.concat(L, '\n') .. '\n')
+    f:close()
+end
+
+-- short text for a key combo: 'shift+1' -> 'S1', 'ctrl+alt+q' -> 'CAQ'
+C.KEY_SHORT = {scrolllock = 'SL', pageup = 'PU', pagedown = 'PD', home = 'Hm', ['end'] = 'End', insert = 'Ins',
+                   delete = 'Del', minus = '-', equals = '=', tab = 'Tab'}
+local function pretty_key(combo)
+    if not combo then return '' end
+    local mods = (combo:find('ctrl+', 1, true) and 'C' or '') .. (combo:find('alt+', 1, true) and 'A' or '') ..
+                 (combo:find('shift+', 1, true) and 'S' or '')
+    local key = combo:match('([^+]+)$') or ''
+    key = C.KEY_SHORT[key] or key:gsub('^num', 'N'):upper()
+    return mods .. key
+end
+
+-- key shown on row r, slot i (row r is showing bar b)
+local function slot_key(r, b, i)
+    if b == row_base(r) and key_of_row[r] and key_of_row[r][i] then
+        return pretty_key(key_of_row[r][i])
+    end
+    for rr = 1, C.MAX_ROWS do
+        if row_base(rr) == b and key_of_row[rr] and key_of_row[rr][i] then
+            return pretty_key(key_of_row[rr][i])
+        end
+    end
+    if key_of_bar[b] and key_of_bar[b][i] then return pretty_key(key_of_bar[b][i]) end
+    return ''
+end
+
+---------------------------------------------------------------- trust roles (data/trusts.lua)
+C.TRUST_ROLE_ORDER = {Tank = 1, Melee = 2, Ranged = 3, Caster = 4, Healer = 5, Support = 6, Special = 7}
+C.TRUST_ROLE_SHORT = {Tank = 'Tank', Melee = 'Melee', Ranged = 'Range', Caster = 'Nuke',
+                          Healer = 'Heal', Support = 'Supp', Special = 'Spec'}
+local trusts = {}
+
+local function load_trusts()
+    trusts = {}
+    local path = C.DATA .. 'trusts.lua'
+    if not windower.file_exists(path) then return end
+    local fn = loadfile(path)
+    local ok, t = false, nil
+    if fn then ok, t = pcall(fn) end
+    if ok and type(t) == 'table' then trusts = t else msg('Could not read data/trusts.lua') end
+end
+
+-- {role, main, sub} for a trust name, or nil
+local function trust_info(name) return name and trusts[name] end
+
+-- short text like "Tank PLD" for the editor list
+local function trust_tag(name)
+    local t = trust_info(name)
+    if not t then return 'Trust' end
+    return (C.TRUST_ROLE_SHORT[t[1]] or t[1]) .. ((t[2] ~= '') and (' ' .. t[2]) or '')
+end
+
+---------------------------------------------------------------- what a slot does
+C.SPELL_PREFIX = {['/ma'] = true, ['/magic'] = true, ['/song'] = true, ['/so'] = true,
+                      ['/ninjutsu'] = true, ['/nin'] = true, ['/blue'] = true}
+C.JA_PREFIX = {['/ja'] = true, ['/jobability'] = true, ['/pet'] = true}
+C.WS_PREFIX = {['/ws'] = true, ['/weaponskill'] = true}
+C.ITEM_PREFIX = {['/item'] = true}
+local info_cache = {}
+
+local function slot_info(cmd)
+    local c = info_cache[cmd]
+    if c ~= nil then return c or nil end
+    local prefix = (cmd:match('^(/%a+)') or ''):lower()
+    local name = cmd:match('"(.-)"')
+    local tg = (cmd:match('<(%w+)>') or ''):lower()
+    local info = false
+    if name then
+        local r
+        if C.SPELL_PREFIX[prefix] then
+            r = find_res('spells', name)
+            if r then info = {kind = 'spell', res = r, recast_id = r.recast_id or r.id, mp = r.mp_cost or 0} end
+        elseif C.JA_PREFIX[prefix] then
+            r = find_res('job_abilities', name)
+            if r then info = {kind = (prefix == '/pet') and 'pet' or 'ja', res = r, recast_id = r.recast_id,
+                              mp = r.mp_cost or 0, tp = r.tp_cost or 0} end
+        elseif C.WS_PREFIX[prefix] then
+            r = find_res('weapon_skills', name)
+            if r then
+                info = {kind = 'ws', res = r, sc = {}}
+                for _, k in ipairs({'skillchain_a', 'skillchain_b', 'skillchain_c'}) do
+                    if r[k] and r[k] ~= '' then info.sc[#info.sc + 1] = r[k] end
+                end
+            end
+        elseif C.ITEM_PREFIX[prefix] then
+            r = find_res('items', name)
+            if r then info = {kind = 'item', res = r, id = r.id} end
+        end
+        if info then
+            local tgs = r.targets or {}
+            info.name = name
+            info.status = r.status
+            info.enemy = tgs.Enemy and (tg == 't' or tg == 'bt' or tg == 'stnpc') or false
+            info.self_buff = r.status and info.kind ~= 'ws' and not tgs.Enemy and
+                             (tg == 'me' or (tgs.Self and not tgs.Party and not tgs.Ally)) or false
+        end
+    end
+    info_cache[cmd] = info
+    return info or nil
+end
+
+---------------------------------------------------------------- hotbar drawing
+local function slot_step()
+    if not settings.icons then return settings.spacing end
+    if settings.names then
+        return math.max(settings.icon_size + 6, math.floor(8 * settings.name_size * 0.75) + 6)
+    end
+    return settings.icon_size + 6
+end
+
+local slot_state = {}   -- last cooldown/dim/glow state per row:slot, to skip redraws
+
+local function slot_x(r, i)
+    local p = bar_pos(r)
+    local step = slot_step()
+    local x = p.x + (i - 1) * step
+    if settings.icons then x = x + math.floor((step - 6 - settings.icon_size) / 2) end
+    return x, p.y
+end
+
+local function draw_row(r)
+    local row = rows[r]
+    local b = row_bar(r)
+    local bar = bars[b] or {}
+    local p = bar_pos(r)
+    local sz = settings.icon_size
+    for i = 1, C.SLOTS do
+        local slot = bar[i]
+        local label = slot and slot.label or ''
+        local key = slot_key(r, b, i)
+        local box, img, frame, nm = row.slots[i], row.icons[i], row.frames[i], row.names[i]
+        local x, y = slot_x(r, i)
+        if settings.icons then
+            frame:size(sz, sz) frame:pos(x, y)
+            img:path(icon_for(slot))
+            img:size(sz, sz)
+            img:pos(x, y)
+            img:color(255, 255, 255)
+            row.glows[i]:size(sz + 16, sz + 16)
+            row.glows[i]:pos(x - 8, y - 8)
+            nm:size(settings.name_size)
+            nm:text(label:sub(1, 8))
+            local w = math.floor(#label:sub(1, 8) * settings.name_size * 0.75)
+            nm:pos(x + math.floor((sz - w) / 2), y + sz + 1)
+            box:text(key)
+            box:size(8)
+            box:bg_alpha(0)
+            box:pad(1)
+            box:pos(x + 1, y)
+        else
+            box:text(string.format('%-3s\n%-8s', key, label:sub(1, 8)))
+            box:size(10)
+            box:bg_alpha(180)
+            box:pad(6)
+            box:pos(x, y)
+        end
+        if editor.open then box:color(140, 220, 255) else box:color(255, 255, 255) end
+        slot_state[r .. ':' .. i] = nil
+    end
+    row.grip:text(string.format('%2d\n::', b))
+    row.grip:pos(p.x - 26, p.y)
+    if C.after_draw then C.after_draw(r) end
+end
+
+refresh = function()
+    for r = 1, C.MAX_ROWS do draw_row(r) end
+end
+
+local function new_image(path)
+    return images.new({
+        pos = {x = 0, y = 0},
+        size = {width = settings.icon_size, height = settings.icon_size},
+        texture = {path = path, fit = false},
+        draggable = false,
+    })
+end
+
+local function create_boxes()
+    for r = 1, C.MAX_ROWS do
+        rows[r] = {grip = new_box('', 4), slots = {}, icons = {}, frames = {}, glows = {}, cds = {}, names = {}, counts = {}}
+        rows[r].grip:color(180, 180, 180)
+        for i = 1, C.SLOTS do
+            rows[r].frames[i] = new_image(C.ICON_DIR .. 'empty.png')
+            rows[r].icons[i]  = new_image(C.ICON_DIR .. 'empty.png')
+            rows[r].glows[i]  = new_image(C.ICON_DIR .. 'glow.png')
+            rows[r].slots[i]  = new_box('')
+            local cd = new_box('', 0)
+            cd:size(14)
+            cd:bold(true)
+            cd:bg_alpha(0)
+            cd:stroke_width(2)
+            cd:stroke_alpha(255)
+            rows[r].cds[i] = cd
+            local ct = new_box('', 0)
+            ct:size(9)
+            ct:bold(true)
+            ct:bg_alpha(0)
+            ct:stroke_width(2)
+            ct:stroke_alpha(255)
+            rows[r].counts[i] = ct
+            local nm = new_box('', 1)
+            nm:size(settings.name_size)
+            nm:bg_alpha(170)
+            nm:stroke_width(2)
+            nm:stroke_alpha(255)
+            rows[r].names[i] = nm
+        end
+    end
+end
+
+-- flash a slot when it is used
+local function flash(b, i)
+    for r = 1, shown_count() do
+        if row_bar(r) == b then
+            local box, img = rows[r].slots[i], rows[r].icons[i]
+            box:color(255, 220, 90)
+            img:color(255, 220, 90)
+            coroutine.schedule(function()
+                box:color(editor.open and 140 or 255, editor.open and 220 or 255, 255)
+                slot_state[r .. ':' .. i] = nil   -- let the state update repaint it
+            end, 0.2)
+        end
+    end
+end
+
+---------------------------------------------------------------- actions
+-- Like FFXIV: a heal or buff that would open FFXI's party cursor goes on your
+-- current target if it's in your party or alliance, otherwise on you.
+local function resolve_cmd(cmd)
+    if not settings.smart_heal then return cmd end
+    if not (cmd:find('<stpt>', 1, true) or cmd:find('<stpc>', 1, true) or cmd:find('<stal>', 1, true)) then
+        return cmd
+    end
+    local t = windower.ffxi.get_mob_by_target('t')
+    local me = windower.ffxi.get_player()
+    local to = '<me>'
+    if t and me and t.id ~= me.id and (t.in_party or t.in_alliance) then to = '<t>' end
+    return (cmd:gsub('<st%a%a>', to))
+end
+
+-- runs a slot's command. A macro is lines joined by " | ", with "/wait N" between:
+--   /ja "Composure" <me> | /wait 1.5 | /ma "Refresh III" <stpt>
+function C.run(cmd)
+    local parts = {}
+    for line in (cmd .. ' | '):gmatch('(.-)%s*|%s*') do
+        line = line:gsub('^%s+', '')
+        if line ~= '' then
+            local w = line:match('^/wait%s+([%d%.]+)$')
+            if w then parts[#parts + 1] = 'wait ' .. w
+            elseif line:sub(1, 2) == '//' then parts[#parts + 1] = line:sub(3)
+            else parts[#parts + 1] = 'input ' .. line end
+        end
+    end
+    if #parts > 0 then windower.send_command(table.concat(parts, '; ')) end
+end
+
+local function use_slot(b, i)
+    local slot = bars[b] and bars[b][i]
+    if not slot or not slot.cmd then return end
+    local cmd = resolve_cmd(slot.cmd)
+    C.fade_wake = wall.t + 4   -- using a slot brings faded bars back for a moment
+    flash(b, i)
+    -- while you're casting, game actions wait in the queue (like FFXIV)
+    if settings.queue and qstate.casting and cmd:sub(1, 1) == '/' and cmd:sub(1, 2) ~= '//' then
+        qstate.cmd, qstate.b, qstate.i = cmd, b, i
+        return
+    end
+    C.run(cmd)
+end
+
+local function page(r, dir)
+    local b = row_base(r) + dir
+    if b > C.MAX_BARS then b = 1 elseif b < 1 then b = C.MAX_BARS end
+    settings['row' .. r] = b
+    config.save(settings)
+    refresh()
+end
+
+---------------------------------------------------------------- cooldowns, dimming, buff glow
+C.STOPPED = {2, 19, 10, 7, 28, 14, 17}   -- sleep, stun, petrify, terror, charm
+local function fmt_cd(s)
+    if s >= 60 then return string.format('%dm', math.ceil(s / 60)) end
+    return tostring(math.ceil(s))
+end
+
+-- Skillchains: SC[first][second] = result (from Ivaar's SkillChains addon chart)
+C.SC = {
+    Light        = {Light = 'Light'},
+    Darkness     = {Darkness = 'Darkness'},
+    Gravitation  = {Distortion = 'Darkness', Fragmentation = 'Fragmentation'},
+    Fragmentation = {Fusion = 'Light', Distortion = 'Distortion'},
+    Distortion   = {Gravitation = 'Darkness', Fusion = 'Fusion'},
+    Fusion       = {Fragmentation = 'Light', Gravitation = 'Gravitation'},
+    Compression  = {Transfixion = 'Transfixion', Detonation = 'Detonation'},
+    Liquefaction = {Impaction = 'Fusion', Scission = 'Scission'},
+    Induration   = {Reverberation = 'Fragmentation', Compression = 'Compression', Impaction = 'Impaction'},
+    Reverberation = {Induration = 'Induration', Impaction = 'Impaction'},
+    Transfixion  = {Scission = 'Distortion', Reverberation = 'Reverberation', Compression = 'Compression'},
+    Scission     = {Liquefaction = 'Liquefaction', Reverberation = 'Reverberation', Detonation = 'Detonation'},
+    Detonation   = {Compression = 'Gravitation', Scission = 'Scission'},
+    Impaction    = {Liquefaction = 'Liquefaction', Detonation = 'Detonation'},
+}
+C.SC_OPEN, C.SC_CLOSE = 3, 10   -- seconds after a WS when the next one can chain
+
+local function chains_with(props, sc)
+    for _, a in ipairs(props or {}) do
+        for _, b in ipairs(sc or {}) do
+            if C.SC[a] and C.SC[a][b] then return true end
+        end
+    end
+    return false
+end
+
+local item_tick = 0
+local function count_items()
+    item_counts = {}
+    for _, bag in ipairs({'inventory', 'temporary'}) do
+        local items = windower.ffxi.get_items(bag)
+        if type(items) == 'table' then
+            for _, it in pairs(items) do
+                if type(it) == 'table' and it.id and it.id > 0 then
+                    item_counts[it.id] = (item_counts[it.id] or 0) + (it.count or 1)
+                end
+            end
+        end
+    end
+end
+
+C.GLOW_PATH = {buff = 'glow.png', ready = 'glow.png', chain = 'glow_chain.png', queue = 'glow_queue.png'}
+
+local function update_states()
+    if not visible then return end
+    local p = windower.ffxi.get_player()
+    if not p then return end
+    local buffs = {}
+    for _, id in ipairs(p.buffs or {}) do buffs[id] = true end
+    local srec = windower.ffxi.get_spell_recasts() or {}
+    local arec = windower.ffxi.get_ability_recasts() or {}
+    local t = windower.ffxi.get_mob_by_target('t')
+    local tdist = t and t.distance and math.sqrt(t.distance) or nil
+    local tsize = t and t.model_size or 0
+    local mp, tp = p.vitals and p.vitals.mp or 0, p.vitals and p.vitals.tp or 0
+    local stopped = false
+    for _, id in ipairs(C.STOPPED) do if buffs[id] then stopped = true end end
+    local silenced, amnesia = buffs[6] or buffs[29], buffs[16]
+    item_tick = item_tick + 1
+    if item_tick % 5 == 1 then count_items() end
+    local res_t = t and resonance[t.id]
+    local chain_open = res_t and (wall.t - res_t.at) >= C.SC_OPEN and (wall.t - res_t.at) <= C.SC_CLOSE
+
+    for r = 1, shown_count() do
+        local row = rows[r]
+        local bar = bars[row_bar(r)] or {}
+        for i = 1, C.SLOTS do
+            local slot = bar[i]
+            local info = slot and slot.cmd and slot_info(slot.cmd)
+            local cd, bad, far, glow = 0, false, false, false
+            local count = nil
+            if info then
+                if info.kind == 'spell' then
+                    cd = (srec[info.recast_id] or 0) / 60
+                    bad = silenced or stopped or info.mp > mp
+                    far = info.enemy and tdist and tdist > 21 + tsize
+                elseif info.kind == 'ja' or info.kind == 'pet' then
+                    cd = info.recast_id and arec[info.recast_id] or 0
+                    bad = amnesia or stopped or info.mp > mp or info.tp > tp
+                    far = info.enemy and tdist and tdist > 18 + tsize
+                elseif info.kind == 'ws' then
+                    bad = amnesia or stopped or tp < 1000
+                    far = tdist and tdist > 4 + tsize
+                elseif info.kind == 'item' then
+                    count = item_counts[info.id] or 0
+                    bad = count == 0 or stopped
+                end
+                if not settings.cooldowns then cd = 0 end
+                if not settings.dim then bad, far = false, false end
+                -- glow: queued > skillchain partner > WS ready > missing buff
+                if qstate.cmd and qstate.b == row_bar(r) and qstate.i == i then
+                    glow = 'queue'
+                elseif settings.ws_helper and info.kind == 'ws' and not bad and not far then
+                    glow = (chain_open and chains_with(res_t.props, info.sc)) and 'chain' or 'ready'
+                elseif settings.reminders and info.self_buff and not buffs[info.status] and cd <= 0 and not bad then
+                    glow = 'buff'
+                end
+            end
+            local key = r .. ':' .. i
+            local state = string.format('%s|%s|%s|%s|%s', cd > 0 and fmt_cd(cd) or '', tostring(bad), tostring(far),
+                                        tostring(glow), tostring(count))
+            if slot_state[key] ~= state then
+                slot_state[key] = state
+                local img, box, cdb = row.icons[i], row.slots[i], row.cds[i]
+                if settings.icons then
+                    if cd > 0 then img:color(70, 70, 70)
+                    elseif far then img:color(220, 90, 90)
+                    elseif bad then img:color(110, 110, 110)
+                    else img:color(255, 255, 255) end
+                    if cd > 0 then
+                        local txt = fmt_cd(cd)
+                        cdb:text(txt)
+                        local x, y = slot_x(r, i)
+                        local sz = settings.icon_size
+                        cdb:pos(x + math.floor((sz - #txt * 10) / 2), y + math.floor(sz / 2) - 11)
+                        cdb:show()
+                    else
+                        cdb:hide()
+                    end
+                    if glow then
+                        row.glows[i]:path(C.ICON_DIR .. C.GLOW_PATH[glow])
+                        row.glows[i]:show()
+                    else
+                        row.glows[i]:hide()
+                    end
+                    local ctb = row.counts[i]
+                    if count then
+                        local txt = tostring(count)
+                        local x, y = slot_x(r, i)
+                        local sz = settings.icon_size
+                        ctb:text(txt)
+                        ctb:pos(x + sz - #txt * 7 - 2, y + sz - 15)
+                        if count == 0 then ctb:color(255, 110, 110) else ctb:color(255, 255, 255) end
+                        ctb:show()
+                    else
+                        ctb:hide()
+                    end
+                else
+                    cdb:hide() row.glows[i]:hide() row.counts[i]:hide()
+                    if cd > 0 or bad then box:color(130, 130, 130)
+                    elseif far then box:color(230, 110, 110)
+                    else box:color(editor.open and 140 or 255, editor.open and 220 or 255, 255) end
+                end
+            end
+        end
+    end
+end
+
+---------------------------------------------------------------- tooltip text
+local function tooltip_text(slot)
+    if not slot or not slot.cmd then return nil end
+    if slot.cmd:find('|', 1, true) then
+        local L = {'Macro: ' .. (slot.label or '')}
+        for line in (slot.cmd .. '|'):gmatch('%s*(.-)%s*|') do
+            if line ~= '' then L[#L + 1] = '  ' .. line end
+        end
+        L[#L + 1] = 'Edit the lines in the bars file, then //hy reload'
+        return table.concat(L, '\n')
+    end
+    local info = slot_info(slot.cmd)
+    local name = slot.cmd:match('"(.-)"') or slot.label
+    if not info then return name end
+    local r = info.res
+    local L = {name}
+    if info.kind == 'spell' then
+        local skill = res.skills and res.skills[r.skill]
+        L[#L + 1] = (skill and skill.en) or r.type or 'Magic'
+        L[#L + 1] = string.format('MP %d   Cast %ss   Recast %ss', r.mp_cost or 0,
+            tostring(r.cast_time or '?'), tostring(r.recast or '?'))
+        local left = (windower.ffxi.get_spell_recasts() or {})[info.recast_id] or 0
+        if left > 0 then L[#L + 1] = string.format('Ready in %ds', math.ceil(left / 60)) end
+    elseif info.kind == 'ja' or info.kind == 'pet' then
+        L[#L + 1] = info.kind == 'pet' and 'Pet command' or 'Job ability'
+        local cost = {}
+        if (r.mp_cost or 0) > 0 then cost[#cost + 1] = 'MP ' .. r.mp_cost end
+        if (r.tp_cost or 0) > 0 then cost[#cost + 1] = 'TP ' .. r.tp_cost end
+        if #cost > 0 then L[#L + 1] = table.concat(cost, '   ') end
+        local left = info.recast_id and (windower.ffxi.get_ability_recasts() or {})[info.recast_id] or 0
+        if left > 0 then L[#L + 1] = string.format('Ready in %ds', math.ceil(left)) end
+    elseif info.kind == 'ws' then
+        L[#L + 1] = 'Weapon skill   TP 1000+'
+    end
+    local tgs = {}
+    for k in pairs(r.targets or {}) do tgs[#tgs + 1] = k end
+    if #tgs > 0 then table.sort(tgs) L[#L + 1] = 'Target: ' .. table.concat(tgs, ', ') end
+    if info.self_buff then L[#L + 1] = 'Glows when this buff is missing' end
+    if r.type == 'Trust' then
+        local t = trust_info(name)
+        if t then
+            L[#L + 1] = 'Trust: ' .. t[1] .. ((t[2] ~= '') and (', ' .. t[2] .. ((t[3] ~= '') and ('/' .. t[3]) or '')) or '')
+        end
+    end
+    return table.concat(L, '\n')
+end
+
+---------------------------------------------------------------- tab targeting
+local function angle_off(a, b)
+    local d = (a - b) % (2 * math.pi)
+    if d > math.pi then d = d - 2 * math.pi end
+    return math.abs(d)
+end
+
+-- true for trusts, pets and anyone in your party or alliance
+local function is_friendly(m)
+    if m.in_party or m.in_alliance or m.charmed then return true end
+    if m.spawn_type == 14 then return true end   -- trusts
+    local party = windower.ffxi.get_party() or {}
+    for _, k in ipairs({'p0','p1','p2','p3','p4','p5','a10','a11','a12','a13','a14','a15','a20','a21','a22','a23','a24','a25'}) do
+        local pm = party[k]
+        if pm and pm.mob then
+            if pm.mob.id == m.id then return true end
+            if pm.mob.pet_index and pm.mob.pet_index == m.index then return true end
+        end
+    end
+    return false
+end
+
+local function nearby_enemies()
+    local me = windower.ffxi.get_mob_by_target('me')
+    if not me then return {} end
+    local cone = math.rad(tonumber(settings.front_angle) or 60)
+    local front_first = settings.tab_mode ~= 'nearest'
+    local list = {}
+    for _, m in pairs(windower.ffxi.get_mob_array()) do
+        -- spawn_type 16 = monster; distance is squared
+        if m.valid_target and m.spawn_type == 16 and m.hpp > 0 and m.id ~= me.id and not is_friendly(m) then
+            local d = math.sqrt(m.distance)
+            if d <= settings.range then
+                local dir = -math.atan2(m.y - me.y, m.x - me.x)
+                local front = angle_off(dir, me.facing or 0) <= cone
+                list[#list + 1] = {mob = m, dist = d, front = front}
+            end
+        end
+    end
+    -- Windower can't read the camera, so "in view" means in front of where your
+    -- character faces (FFXI's camera normally looks the same way).
+    if front_first then
+        local ahead = {}
+        for _, e in ipairs(list) do if e.front then ahead[#ahead + 1] = e end end
+        if #ahead > 0 then list = ahead end   -- nothing ahead: fall back to anywhere
+    end
+    table.sort(list, function(a, b) return a.dist < b.dist end)
+    return list
+end
+
+local tab_target_id = nil   -- the last mob Tab picked
+
+local function set_target(mob)
+    -- Fakes an "assist response" so the client targets the mob.
+    local player = windower.ffxi.get_player()
+    if not player then return end
+    tab_target_id = mob.id
+    if settings.tab_unlock then
+        -- the fake assist can lock you on; turn the lock off so Escape works normally
+        -- check a few times quickly so the camera barely swings
+        for _, delay in ipairs({0.05, 0.15, 0.35}) do
+            coroutine.schedule(function()
+                local p = windower.ffxi.get_player()
+                if p and p.target_locked then windower.send_command('input /lockon') end
+            end, delay)
+        end
+    end
+    packets.inject(packets.new('incoming', 0x058, {
+        ['Player']       = player.id,
+        ['Target']       = mob.id,
+        ['Player Index'] = player.index,
+    }))
+end
+
+-- Drop your target: release lock-on if it's on, then press Escape.
+local function clear_target()
+    tab_target_id = nil
+    local p = windower.ffxi.get_player()
+    if p and p.target_locked then
+        windower.send_command('input /lockon; wait 0.3; setkey escape down; wait 0.05; setkey escape up')
+    else
+        windower.send_command('setkey escape down; wait 0.05; setkey escape up')
+    end
+end
+
+-- Keep the same order while you keep pressing Tab (like FFXIV), so turning
+-- toward a new target doesn't reshuffle the list. A fresh list is made after 3s.
+local cycle = {ids = {}, at = 0, clock = 0}
+
+local function cycle_target(dir)
+    local now = cycle.clock
+    local fresh = (now - cycle.at) > 3 or #cycle.ids == 0
+    cycle.at = now
+    if fresh then
+        cycle.ids = {}
+        for _, e in ipairs(nearby_enemies()) do cycle.ids[#cycle.ids + 1] = e.mob.id end
+    end
+    -- drop anything that died, left or went out of range
+    local live = {}
+    for _, id in ipairs(cycle.ids) do
+        local m = windower.ffxi.get_mob_by_id(id)
+        if m and m.valid_target and m.hpp > 0 and math.sqrt(m.distance) <= settings.range then
+            live[#live + 1] = m
+        end
+    end
+    if #live == 0 and not fresh then
+        cycle.ids = {}
+        return cycle_target(dir)
+    end
+    if #live == 0 then return end
+    local cur = windower.ffxi.get_mob_by_target('t')
+    local pos = 0
+    if cur then
+        for i, m in ipairs(live) do
+            if m.id == cur.id then pos = i break end
+        end
+    end
+    local nxt = pos + dir
+    if nxt < 1 then nxt = #live elseif nxt > #live then nxt = 1 end
+    set_target(live[nxt])
+end
+
+---------------------------------------------------------------- action list
+C.ROMAN = {[' VI$'] = '6', [' V$'] = '5', [' IV$'] = '4', [' III$'] = '3', [' II$'] = '2'}
+
+-- Make a button label of 8 characters or less from a name.
+local function make_label(name)
+    local s = name
+    if #s <= 8 then return s end
+    for pat, n in pairs(C.ROMAN) do
+        if s:find(pat) then s = s:gsub(pat, n) break end
+    end
+    if #s <= 8 then return s end
+    s = s:gsub("'", ''):gsub('%-', '')
+    if #s <= 8 then return s end
+    local nospace = s:gsub(' ', '')
+    if #nospace <= 8 then return nospace end
+    -- drop vowels after the first letter of each word
+    local words = {}
+    for w in s:gmatch('%S+') do
+        words[#words + 1] = w:sub(1, 1) .. w:sub(2):gsub('[aeiouAEIOU]', '')
+    end
+    s = table.concat(words, '')
+    return s:sub(1, 8)
+end
+
+local function pick_target(targets)
+    if not targets then return '<t>' end
+    if targets.Enemy then return '<t>' end
+    if targets.Party or targets.Ally or targets.Player or targets.NPC then return '<stpt>' end
+    return '<me>'
+end
+
+local function ids_of(t)
+    local out = {}
+    if not t then return out end
+    for k, v in pairs(t) do
+        local id = type(v) == 'number' and v or (type(k) == 'number' and v and k) or nil
+        if id then out[#out + 1] = id end
+    end
+    return out
+end
+
+C.SPELL_KIND = {
+    WhiteMagic = 'Magic', BlackMagic = 'Magic', BlueMagic = 'Magic', BardSong = 'Magic',
+    Ninjutsu = 'Magic', SummonerPact = 'Magic', Geomancy = 'Magic', Trust = 'Trust',
+}
+
+---------------------------------------------------------------- extras: job gauge, SP ready, cooldown list, damage numbers
+-- Everything lives in G so it adds only one top-level name (Lua allows 200).
+local G = {gauge = {}, cd = {}, fly = {pool = {}, next = 1}, roll = nil, screen = {w = 1920, h = 1080}, moving = false, marks = {}}
+
+-- each job's SP (1-hour) ability, shown on the gauge as "SP ready"
+G.SP1 = {WAR = 'Mighty Strikes', MNK = 'Hundred Fists', WHM = 'Benediction', BLM = 'Manafont',
+         RDM = 'Chainspell', THF = 'Perfect Dodge', PLD = 'Invincible', DRK = 'Blood Weapon',
+         BST = 'Familiar', BRD = 'Soul Voice', RNG = 'Eagle Eye Shot', SAM = 'Meikyo Shisui',
+         NIN = 'Mijin Gakure', DRG = 'Spirit Surge', SMN = 'Astral Flow', BLU = 'Azure Lore',
+         COR = 'Wild Card', PUP = 'Overdrive', DNC = 'Trance', SCH = 'Tabula Rasa',
+         GEO = 'Bolster', RUN = 'Elemental Sforzo'}
+
+function G.panel_box(pad)
+    local b = new_box('', pad or 4)
+    b:bg_color(16, 28, 72) b:bg_alpha(215)
+    b:stroke_width(1) b:stroke_alpha(200)
+    return b
+end
+
+function G.create()
+    G.gauge.title = G.panel_box(3)
+    G.gauge.title:bold(true)
+    G.gauge.body = G.panel_box(4)
+    G.cd.title = G.panel_box(3)
+    G.cd.title:bold(true)
+    G.cd.title:text('Cooldowns')
+    G.cd.body = G.panel_box(4)
+    for i = 1, 14 do
+        local b = new_box('', 0)
+        b:bg_alpha(0) b:bold(true) b:stroke_width(2) b:stroke_alpha(255)
+        b:size(14)
+        G.fly.pool[i] = {box = b, life = 0}
+    end
+    local ws = windower.get_windower_settings and windower.get_windower_settings()
+    if ws then G.screen.w, G.screen.h = ws.ui_x_res or ws.x_res or 1920, ws.ui_y_res or ws.y_res or 1080 end
+end
+
+function G.hide_all()
+    G.gauge.title:hide() G.gauge.body:hide()
+    G.cd.title:hide() G.cd.body:hide()
+    for _, f in ipairs(G.fly.pool) do f.box:hide() f.life = 0 end
+end
+
+---------------------------------------------------------------- job gauge
+function G.pips(n, max)
+    n = math.max(0, math.min(n, max))
+    return string.rep('o', n) .. string.rep('.', max - n)
+end
+
+-- names of the buffs you have right now, counted
+function G.buff_names(p)
+    local names = {}
+    for _, id in ipairs(p.buffs or {}) do
+        local b = res.buffs[id]
+        if b then names[b.en] = (names[b.en] or 0) + 1 end
+    end
+    return names
+end
+
+function G.gauge_lines(p, names)
+    local job = p.main_job
+    local L = {}
+    if job == 'DNC' then
+        local fm = 0
+        for k = 1, 5 do if names['Finishing Move ' .. k] then fm = k end end
+        if names['Finishing Move (6+)'] then fm = 6 end
+        L[#L + 1] = 'Finishing Moves  ' .. G.pips(fm, 6)
+    elseif job == 'COR' then
+        if names['Bust'] then
+            L[#L + 1] = 'BUST'
+        elseif G.roll then
+            L[#L + 1] = G.roll.name .. ': ' .. G.roll.value
+        end
+        if names['Double-Up Chance'] then L[#L + 1] = 'Double-Up ready' end
+    elseif job == 'SCH' then
+        local rc = (windower.ffxi.get_ability_recasts() or {})[231] or 0
+        L[#L + 1] = rc > 0 and string.format('Stratagems  recharging %ds', math.ceil(rc)) or 'Stratagems  full'
+    elseif job == 'RUN' then
+        local runes = {}
+        for _, r in ipairs({'Ignis', 'Gelus', 'Flabra', 'Tellus', 'Sulpor', 'Unda', 'Lux', 'Tenebrae'}) do
+            if names[r] then runes[#runes + 1] = r .. (names[r] > 1 and (' x' .. names[r]) or '') end
+        end
+        L[#L + 1] = 'Runes  ' .. (#runes > 0 and table.concat(runes, ', ') or '-')
+    elseif job == 'NIN' then
+        local sh = names['Copy Image (4+)'] and 4 or names['Copy Image (3)'] and 3 or
+                   names['Copy Image (2)'] and 2 or names['Copy Image'] and 1 or 0
+        L[#L + 1] = 'Shadows  ' .. G.pips(sh, 4)
+    elseif job == 'WHM' then
+        L[#L + 1] = 'Afflatus  ' .. (names['Afflatus Solace'] and 'Solace' or names['Afflatus Misery'] and 'Misery' or '-')
+    elseif job == 'RDM' then
+        L[#L + 1] = 'Composure  ' .. (names['Composure'] and 'on' or 'OFF')
+    elseif job == 'THF' then
+        L[#L + 1] = 'Sneak Attack ' .. (names['Sneak Attack'] and 'on' or '-') ..
+                    '   Trick Attack ' .. (names['Trick Attack'] and 'on' or '-')
+    elseif job == 'WAR' then
+        local on = {}
+        for _, b in ipairs({'Berserk', 'Aggressor', 'Warcry', 'Defender'}) do if names[b] then on[#on + 1] = b end end
+        L[#L + 1] = 'Buffs  ' .. (#on > 0 and table.concat(on, ', ') or '-')
+    end
+    if job == 'BST' or job == 'SMN' or job == 'PUP' or job == 'DRG' then
+        local pet = windower.ffxi.get_mob_by_target('pet')
+        L[#L + 1] = pet and string.format('%s  HP %d%%', pet.name or 'Pet', pet.hpp or 0) or 'No pet'
+    end
+    return L
+end
+
+function G.update_gauge()
+    local g = G.gauge
+    if not visible or not settings.job_gauge then g.title:hide() g.body:hide() return end
+    local p = windower.ffxi.get_player()
+    if not p then return end
+    local L = G.gauge_lines(p, G.buff_names(p))
+    -- SP ability (like FFXIV's Limit Break)
+    local sp = (windower.ffxi.get_ability_recasts() or {})[0]
+    local sp_name = G.SP1[p.main_job]
+    if sp_name and sp then
+        if sp <= 0 then
+            L[#L + 1] = 'SP READY  ' .. sp_name
+        else
+            L[#L + 1] = string.format('SP %d:%02d  %s', math.floor(sp / 3600), math.floor(sp % 3600 / 60), sp_name)
+        end
+    end
+    if #L == 0 and G.moving then L[1] = '(no gauge for this job)' end
+    if #L == 0 then g.title:hide() g.body:hide() return end
+    local x, y = settings.gauge.x, settings.gauge.y
+    g.title:text((p.main_job or '') .. ' gauge')
+    g.title:pos(x, y)
+    g.body:text(table.concat(L, '\n'))
+    g.body:pos(x, y + 22)
+    local ready = sp and sp <= 0
+    if ready then g.body:color(255, 235, 150) else g.body:color(235, 238, 248) end
+    g.title:show() g.body:show()
+end
+
+---------------------------------------------------------------- cooldown list
+function G.update_cd()
+    local c = G.cd
+    if not visible or not settings.cd_list then c.title:hide() c.body:hide() return end
+    local list = {}
+    local ar = windower.ffxi.get_ability_recasts() or {}
+    for id, secs in pairs(ar) do
+        if secs and secs > 0 and id ~= 0 then
+            local r = res.ability_recasts and res.ability_recasts[id]
+            list[#list + 1] = {name = r and r.en or ('Ability ' .. id), left = secs}
+        end
+    end
+    local sr = windower.ffxi.get_spell_recasts() or {}
+    for id, ticks in pairs(sr) do
+        if ticks and ticks > 0 then
+            local r = res.spells[id]
+            if r and r.type ~= 'Trust' then list[#list + 1] = {name = r.en, left = ticks / 60} end
+        end
+    end
+    if #list == 0 and G.moving then list[1] = {name = 'Sample ability', left = 42} end
+    if #list == 0 then c.title:hide() c.body:hide() return end
+    table.sort(list, function(a, b) return a.left < b.left end)
+    local L = {}
+    for i = 1, math.min(10, #list) do
+        local e = list[i]
+        local t = e.left >= 60 and string.format('%d:%02d', math.floor(e.left / 60), math.floor(e.left % 60))
+                                or string.format('%ds', math.ceil(e.left))
+        L[#L + 1] = string.format('%-18s %6s', e.name:sub(1, 18), t)
+    end
+    local x, y = settings.cdlist.x, settings.cdlist.y
+    c.title:pos(x, y)
+    c.body:text(table.concat(L, '\n'))
+    c.body:pos(x, y + 22)
+    c.title:show() c.body:show()
+end
+
+---------------------------------------------------------------- damage numbers (flytext)
+-- dealt: right of center, taken: left of center, heals: green
+G.DMG = {[1] = 'hit', [67] = 'crit', [2] = 'spell', [252] = 'spell', [185] = 'ws', [187] = 'ws',
+                 [110] = 'ja', [352] = 'hit', [353] = 'crit', [264] = 'spell', [157] = 'ws'}
+G.HEAL = {[7] = true, [24] = true, [102] = true, [263] = true, [367] = true}
+
+function G.fly_add(text, kind)
+    if not settings.flytext then return end
+    local f = G.fly.pool[G.fly.next]
+    G.fly.next = G.fly.next % #G.fly.pool + 1
+    local cx, cy = G.screen.w / 2, G.screen.h / 2
+    local jitter = (G.fly.next % 5) * 14 - 28
+    if kind == 'taken' then f.x, f.y = cx - 220 + jitter, cy - 40
+    elseif kind == 'heal' then f.x, f.y = cx - 40 + jitter, cy - 80
+    else f.x, f.y = cx + 140 + jitter, cy - 60 end
+    f.box:text(text)
+    f.box:size(kind == 'crit' and 18 or 14)
+    if kind == 'taken' then f.box:color(255, 110, 110)
+    elseif kind == 'heal' then f.box:color(130, 240, 140)
+    elseif kind == 'crit' then f.box:color(255, 220, 90)
+    else f.box:color(255, 255, 255) end
+    f.box:alpha(255)
+    f.box:pos(f.x, f.y)
+    f.box:show()
+    f.life = 1.3
+end
+
+function G.fly_step(dt)
+    for _, f in ipairs(G.fly.pool) do
+        if f.life > 0 then
+            f.life = f.life - dt
+            f.y = f.y - 40 * dt
+            f.box:pos(f.x, f.y)
+            if f.life < 0.5 then f.box:alpha(math.max(0, math.floor(255 * f.life / 0.5))) end
+            if f.life <= 0 then f.box:hide() end
+        end
+    end
+end
+
+-- called from the action event
+function G.track(act)
+    local me = windower.ffxi.get_player()
+    if not me then return end
+    -- COR roll total (Phantom Roll and Double-Up)
+    if act.actor_id == me.id and act.category == 6 then
+        local ja = res.job_abilities[act.param]
+        local a = act.targets and act.targets[1] and act.targets[1].actions and act.targets[1].actions[1]
+        if ja and a then
+            if ja.type == 'CorsairRoll' then G.roll = {name = ja.en, value = a.param}
+            elseif ja.en == 'Double-Up' and G.roll then G.roll.value = a.param end
+        end
+    end
+    if not settings.flytext or not visible then return end
+    for _, t in ipairs(act.targets or {}) do
+        for _, a in ipairs(t.actions or {}) do
+            local dmg = G.DMG[a.message]
+            if G.HEAL[a.message] and t.id == me.id and (a.param or 0) > 0 then
+                G.fly_add('+' .. a.param, 'heal')
+            elseif dmg and (a.param or 0) > 0 then
+                if act.actor_id == me.id and t.id ~= me.id then
+                    G.fly_add(tostring(a.param), dmg == 'crit' and 'crit' or 'dealt')
+                elseif t.id == me.id and act.actor_id ~= me.id then
+                    G.fly_add('-' .. a.param, 'taken')
+                end
+            end
+        end
+    end
+end
+
+---------------------------------------------------------------- gear sets for the editor
+-- FFXI's own /equipset and /lockstyleset, plus the sets in your GearSwap file
+function G.gear_list()
+    local out = {}
+    for n = 1, 10 do
+        out[#out + 1] = {name = 'Equip set ' .. n, label = 'Equip ' .. n, cmd = '/equipset ' .. n}
+    end
+    for n = 1, 10 do
+        out[#out + 1] = {name = 'Lockstyle set ' .. n, label = 'Style ' .. n, cmd = '/lockstyleset ' .. n}
+    end
+    out[#out + 1] = {name = 'Lockstyle off', label = 'StyleOff', cmd = '/lockstyle off'}
+    local p = windower.ffxi.get_player()
+    if not p then return out end
+    local dir = windower.windower_path .. 'addons/GearSwap/data/'
+    local n, j = p.name or '', p.main_job or ''
+    for _, f in ipairs({n .. '_' .. j .. '.lua', n .. '/' .. j .. '.lua', n .. '_' .. j .. '_Gear.lua',
+                        n .. '/' .. n .. '_' .. j .. '.lua', j .. '.lua'}) do
+        local fh = io.open(dir .. f, 'r')
+        if fh then
+            local seen = {}
+            for line in fh:lines() do
+                local path = line:match('^%s*sets%.([%w_%.]+)%s*=')
+                if path and not seen[path] and #out < 140 then
+                    seen[path] = true
+                    local last = path:match('([%w_]+)$') or path
+                    out[#out + 1] = {name = 'GS ' .. path, label = make_label(last),
+                                     cmd = '//gs equip sets.' .. path}
+                end
+            end
+            fh:close()
+            break
+        end
+    end
+    return out
+end
+
+local function build_list()
+    local list = {}
+    local p = windower.ffxi.get_player()
+    if not p then editor.list = list return end
+    local mj, ml = p.main_job_id, p.main_job_level or 0
+    local sj, sl = p.sub_job_id, p.sub_job_level or 0
+
+    -- spells you know and can cast at your levels
+    local known = windower.ffxi.get_spells() or {}
+    for id, has in pairs(known) do
+        local sp = res.spells[id]
+        if has and sp and sp.levels then
+            local lv = nil
+            if mj and sp.levels[mj] and sp.levels[mj] <= ml then lv = sp.levels[mj] end
+            if sj and sp.levels[sj] and sp.levels[sj] <= sl then
+                if not lv or sp.levels[sj] < lv then lv = sp.levels[sj] end
+            end
+            local kind = C.SPELL_KIND[sp.type] or 'Magic'
+            if lv or kind == 'Trust' then
+                list[#list + 1] = {
+                    name = sp.en, kind = kind, level = lv or 0,
+                    cmd = (sp.prefix or '/magic') .. ' "' .. sp.en .. '" ' ..
+                          (kind == 'Trust' and '<me>' or pick_target(sp.targets)),
+                }
+            end
+        end
+    end
+
+    -- job abilities, blood pacts, weapon skills you can use now
+    local ab = windower.ffxi.get_abilities() or {}
+    for _, id in ipairs(ids_of(ab.job_abilities)) do
+        local a = res.job_abilities[id]
+        if a then
+            local kind = (a.prefix == '/pet') and 'Pet' or 'Ability'
+            list[#list + 1] = {
+                name = a.en, kind = kind, level = 0,
+                cmd = (a.prefix or '/jobability') .. ' "' .. a.en .. '" ' .. pick_target(a.targets),
+            }
+        end
+    end
+    for _, id in ipairs(ids_of(ab.weapon_skills)) do
+        local w = res.weapon_skills[id]
+        if w then
+            list[#list + 1] = {name = w.en, kind = 'WS', level = 0,
+                               cmd = '/weaponskill "' .. w.en .. '" <t>'}
+        end
+    end
+
+    -- usable items you're carrying (inventory and temporary items)
+    local seen_items = {}
+    for _, bag in ipairs({'inventory', 'temporary'}) do
+        local items = windower.ffxi.get_items(bag)
+        if type(items) == 'table' then
+            for _, it in pairs(items) do
+                if type(it) == 'table' and it.id and it.id > 0 and not seen_items[it.id] then
+                    seen_items[it.id] = true
+                    local r = res.items[it.id]
+                    if r and r.category == 'Usable' then
+                        list[#list + 1] = {name = r.en, kind = 'Item', level = 0,
+                                           cmd = '/item "' .. r.en .. '" ' .. pick_target(r.targets)}
+                    end
+                end
+            end
+        end
+    end
+
+    -- basics
+    for _, e in ipairs({
+        {name = 'Attack',     cmd = '/attack <t>'},
+        {name = 'Attack off', cmd = '/attack off'},
+        {name = 'Check',      cmd = '/check <t>'},
+        {name = 'Heal',       cmd = '/heal'},
+        {name = 'Assist',     cmd = '/assist <t>'},
+        {name = 'Ranged',     cmd = '/shoot <t>'},
+        {name = 'Lock on',    cmd = '/lockon <t>'},
+    }) do
+        list[#list + 1] = {name = e.name, kind = 'Basic', level = 0, cmd = e.cmd}
+    end
+
+    -- gear: FFXI equip/lockstyle sets and your GearSwap sets
+    for _, e in ipairs(G.gear_list()) do
+        list[#list + 1] = {name = e.name, label = e.label, kind = 'Gear', level = 0, cmd = e.cmd}
+    end
+
+    local order = {Basic = 1, Ability = 2, Pet = 3, WS = 4, Magic = 5, Trust = 6, Item = 7, Gear = 8}
+    table.sort(list, function(a, b)
+        if a.kind ~= b.kind then return order[a.kind] < order[b.kind] end
+        if a.kind == 'Trust' then
+            -- trusts: grouped by role (tanks, melee, ranged, casters, healers, support)
+            local ra, rb = trust_info(a.name), trust_info(b.name)
+            local oa = ra and C.TRUST_ROLE_ORDER[ra[1]] or 9
+            local ob = rb and C.TRUST_ROLE_ORDER[rb[1]] or 9
+            if oa ~= ob then return oa < ob end
+            return a.name < b.name
+        end
+        if a.level ~= b.level then return a.level < b.level end
+        return a.name < b.name
+    end)
+    for _, e in ipairs(list) do e.label = e.label or make_label(e.name) end
+    editor.list = list
+end
+
+C.CATS = {'All', 'Magic', 'Ability', 'Pet', 'WS', 'Trust', 'Item', 'Gear', 'Basic'}
+
+local function shown_list()
+    local out = {}
+    local f = editor.filter and editor.filter:lower()
+    for i, e in ipairs(editor.list) do
+        if (editor.cat == 'All' or e.kind == editor.cat) and
+           (not f or e.name:lower():find(f, 1, true)) then
+            out[#out + 1] = i
+        end
+    end
+    return out
+end
+
+---------------------------------------------------------------- editor drawing
+C.ROWS = 16
+C.ROW_W = 30
+local ed = {cats = {}, rows = {}, icons = {}, done = nil, up = nil, down = nil, info = nil, close = nil, panel = nil,
+            title = nil, barlabel = nil, prev = nil, next = nil, barval = nil, search = nil}
+
+-- FFXI menu look: text sits on the blue window, buttons are lighter blue
+local function ffxi_text(b)
+    b:bg_alpha(0)
+    b:stroke_width(1)
+    b:stroke_alpha(200)
+    return b
+end
+local function ffxi_button(b)
+    b:bg_color(45, 65, 130)
+    b:bg_alpha(220)
+    b:stroke_width(1)
+    b:stroke_alpha(200)
+    return b
+end
+-- tabs look like buttons; the open one is brighter with yellow text
+local function ffxi_tab(b, active)
+    if active then
+        b:bg_color(95, 125, 205) b:bg_alpha(240) b:color(255, 235, 150)
+    else
+        b:bg_color(30, 44, 92) b:bg_alpha(210) b:color(190, 200, 230)
+    end
+end
+-- the window's title doubles as its drag handle (full width, so it's easy to grab)
+local function ffxi_title(text)
+    local b = ffxi_text(new_box(string.format('%-48s', text), 5))
+    b:bold(true)
+    b:color(255, 255, 255)
+    return b
+end
+
+local function create_editor()
+    ed.panel = images.new({pos = {x = 0, y = 0}, size = {width = 400, height = 520},
+                           texture = {path = C.ICON_DIR .. 'panel.png', fit = false}, draggable = false})
+    ed.title = ffxi_title('Hydaelyn Editor')
+    for i, c in ipairs(C.CATS) do ed.cats[i] = ffxi_button(new_box(c, 4)) end
+    ed.barlabel = ffxi_text(new_box('Editing bar:', 3))
+    ed.prev   = ffxi_button(new_box(' < ', 3))
+    ed.barval = ffxi_text(new_box('1', 3))
+    ed.barval:bold(true)
+    ed.next   = ffxi_button(new_box(' > ', 3))
+    ed.done = ffxi_button(new_box(' Done ', 4))
+    ed.macro = ffxi_button(new_box(' Macro: Off ', 3))
+    ed.search = ffxi_text(new_box('', 3))
+    ed.search:bg_color(8, 14, 36) ed.search:bg_alpha(235)
+    for i = 1, C.ROWS do
+        -- small icon beside each action in the list (same icon the bar will use)
+        ed.icons[i] = images.new({pos = {x = 0, y = 0}, size = {width = 18, height = 18},
+                                  texture = {path = C.ICON_DIR .. 'empty.png', fit = false}, draggable = false})
+        ed.rows[i] = ffxi_text(new_box('', 3))
+    end
+    ed.up   = ffxi_button(new_box(' Up ', 4))
+    ed.down = ffxi_button(new_box(' Down ', 4))
+    ed.info = ffxi_text(new_box('', 4))
+    ed.close = ffxi_button(new_box(' X ', 4))
+    ed.close:bold(true)
+end
+
+local function editor_show(on)
+    local all = {ed.panel, ed.title, ed.barlabel, ed.prev, ed.barval, ed.next, ed.done, ed.macro, ed.up, ed.down, ed.info, ed.close, ed.search}
+    for _, b in ipairs(ed.cats) do all[#all + 1] = b end
+    for _, b in ipairs(ed.rows) do all[#all + 1] = b end
+    for _, b in ipairs(all) do if on then b:show() else b:hide() end end
+    if not on then for _, b in ipairs(ed.icons) do b:hide() end end
+end
+
+local function draw_editor()
+    if not editor.open then return end
+    local x, y = settings.editor.x, settings.editor.y
+    ed.panel:pos(x - 10, y - 10)
+
+    ed.title:pos(x - 4, y - 6)
+    ed.close:pos(x + 352, y - 5)
+
+    -- category tabs
+    local cx = x
+    for i, c in ipairs(C.CATS) do
+        ed.cats[i]:text(c)
+        ed.cats[i]:pos(cx, y + 30)
+        ffxi_tab(ed.cats[i], c == editor.cat)
+        cx = cx + (#c * 7) + 10
+    end
+
+    -- which bar you're editing (it shows in row 1 while the editor is open)
+    ed.barlabel:pos(x, y + 60)
+    ed.prev:pos(x + 96, y + 58)
+    ed.barval:text(C.bar_name(row_base(1)))
+    ed.barval:pos(x + 126, y + 60)
+    ed.next:pos(x + 146, y + 58)
+    ed.macro:text(editor.macro and ' Macro: On ' or ' Macro: Off ')
+    if editor.macro then ed.macro:color(255, 220, 90) else ed.macro:color(255, 255, 255) end
+
+    -- search box
+    local stext = editor.filter or ''
+    if typing == 'editor' then
+        ed.search:text(string.format('%-24s', 'Find: ' .. stext .. '_'))
+        ed.search:color(255, 255, 255)
+    elseif stext ~= '' then
+        ed.search:text(string.format('%-24s', 'Find: ' .. stext))
+        ed.search:color(255, 235, 150)
+    else
+        ed.search:text(string.format('%-24s', 'Search...'))
+        ed.search:color(140, 150, 185)
+    end
+    ed.search:pos(x + 192, y + 59)
+
+    -- list rows
+    local idx = shown_list()
+    local max_scroll = math.max(0, #idx - C.ROWS)
+    if editor.scroll > max_scroll then editor.scroll = max_scroll end
+    if editor.scroll < 0 then editor.scroll = 0 end
+    for r = 1, C.ROWS do
+        local li = idx[editor.scroll + r]
+        local e = li and editor.list[li]
+        local line = ''
+        if e then
+            if e.kind == 'Trust' then
+                line = string.format('%-20s %9s', e.name:sub(1, 20), trust_tag(e.name))
+            else
+                local tag = e.kind == 'Magic' and ('Lv' .. e.level) or e.kind
+                line = string.format('%-21s %7s', e.name:sub(1, 21), tag)
+            end
+        end
+        ed.rows[r]:text(string.format('%-' .. C.ROW_W .. 's', line))
+        ed.rows[r]:pos(x + 22, y + 90 + (r - 1) * 20)
+        if e then
+            ed.icons[r]:path(icon_for({cmd = e.cmd}))
+            ed.icons[r]:pos(x, y + 90 + (r - 1) * 20 + 1)
+            ed.icons[r]:show()
+        else
+            ed.icons[r]:hide()
+        end
+        if li and li == editor.selected then
+            ed.rows[r]:color(255, 255, 255)
+            ed.rows[r]:bg_color(80, 110, 190)
+            ed.rows[r]:bg_alpha(190)
+        else
+            ed.rows[r]:color(235, 238, 248)
+            ed.rows[r]:bg_alpha(0)
+        end
+    end
+
+    local by = y + 90 + C.ROWS * 20 + 8
+    ed.up:pos(x, by)
+    ed.down:pos(x + 50, by)
+    ed.macro:pos(x + 130, by)
+    ed.done:pos(x + 318, by)
+    local first = #idx == 0 and 0 or editor.scroll + 1
+    local last = math.min(#idx, editor.scroll + C.ROWS)
+    local sel = editor.selected and editor.list[editor.selected]
+    ed.info:text(string.format('%d-%d of %d', first, last, #idx) ..
+        (editor.filter and ('  find: ' .. editor.filter) or '') ..
+        '\n' .. (editor.cat == 'Trust' and 'Click a trust to call it, or drag it to a slot.' or
+                  (sel and ('Picked: ' .. sel.name:sub(1, 24)) or 'Drag an action to a slot.')) ..
+        '\n' .. (editor.macro and 'Macro on: drops add to a filled slot.' or 'Drag slots to swap. Right-click clears.'))
+    ed.info:pos(x, by + 26)
+end
+
+local function open_editor(on)
+    editor.open = on
+    if on then
+        update_job_from_player()
+        build_list()
+        editor.scroll, editor.selected = 0, nil
+        editor_show(true)
+        draw_editor()
+        msg('Editor open. Click an action, then a slot. //hy edit to close.')
+    else
+        editor_show(false)
+        if typing == 'editor' then typing = nil end
+        msg('Editor closed.')
+    end
+    refresh()
+end
+
+-- put an action from the list into a slot
+local function assign(bar_n, slot_n, e)
+    ensure_bar(bar_n)
+    local old = bars[bar_n][slot_n]
+    if e and editor.macro and editor.open and old and old.cmd then
+        -- macro mode: add this action after what the slot already does
+        old.cmd = old.cmd .. ' | /wait ' .. tostring(settings.macro_wait) .. ' | ' .. e.cmd
+        if old.label and old.label:sub(-1) ~= '+' then old.label = old.label:sub(1, 7) .. '+' end
+        msg('Macro now: ' .. old.cmd)
+        save_bars()
+        refresh()
+        return
+    end
+    bars[bar_n][slot_n] = e and {label = e.label, cmd = e.cmd} or {}
+    save_bars()
+    refresh()
+end
+
+local function find_action(name)
+    if #editor.list == 0 then build_list() end
+    local n = name:lower()
+    for _, e in ipairs(editor.list) do
+        if e.name:lower() == n then return e end
+    end
+    for _, e in ipairs(editor.list) do
+        if e.name:lower():find(n, 1, true) then return e end
+    end
+end
+
+---------------------------------------------------------------- cast bar
+local cast = {bg = nil, fill = nil, label = nil, active = false, name = '', elapsed = 0, dur = 1, done_at = nil}
+
+local function create_castbar()
+    cast.bg = images.new({pos = {x = 0, y = 0}, size = {width = settings.cast_w, height = 10},
+                          texture = {path = C.ICON_DIR .. 'white.png', fit = false}, draggable = false})
+    cast.bg:color(15, 15, 22) cast.bg:alpha(200)
+    cast.fill = images.new({pos = {x = 0, y = 0}, size = {width = 1, height = 6},
+                            texture = {path = C.ICON_DIR .. 'white.png', fit = false}, draggable = false})
+    cast.fill:color(110, 190, 255)
+    cast.label = new_box('', 2)
+    cast.label:bg_alpha(0)
+    cast.label:stroke_width(2)
+    cast.label:stroke_alpha(255)
+    cast.label:size(10)
+end
+
+local function cast_place()
+    local x, y = settings.cast.x, settings.cast.y
+    cast.label:pos(x, y)
+    cast.bg:pos(x, y + 18)
+    cast.bg:size(settings.cast_w, 10)
+    cast.fill:pos(x + 2, y + 20)
+end
+
+local function cast_show(on)
+    for _, o in ipairs({cast.bg, cast.fill, cast.label}) do
+        if on then o:show() else o:hide() end
+    end
+end
+
+local function cast_draw()
+    local w = settings.cast_w - 4
+    local pct = cast.dur > 0 and math.min(cast.elapsed / cast.dur, 1) or 1
+    cast.fill:size(math.max(1, math.floor(w * pct)), 6)
+    cast.label:text(string.format('%s   %.1f', cast.name, math.max(0, cast.dur - cast.elapsed)))
+end
+
+local function cast_start(name, seconds)
+    qstate.casting = true
+    if not settings.castbar then return end
+    cast.active, cast.name, cast.elapsed, cast.dur, cast.done_at = true, name, 0, math.max(seconds or 1, 0.5), nil
+    cast.fill:color(110, 190, 255)
+    cast_place()
+    cast_draw()
+    if visible then cast_show(true) end
+end
+
+local function cast_end(ok)
+    -- fire whatever was queued during the cast, after the cast recovery
+    qstate.casting = false
+    if qstate.cmd then
+        local cmd = qstate.cmd
+        coroutine.schedule(function()
+            if qstate.cmd == cmd then
+                qstate.cmd, qstate.b, qstate.i = nil, nil, nil
+                C.run(cmd)
+            end
+        end, tonumber(settings.queue_delay) or 2.5)
+    end
+    if not cast.active then return end
+    cast.active = false
+    if ok then
+        cast.elapsed = cast.dur
+        cast_draw()
+        cast.label:text(cast.name)
+    else
+        cast.fill:color(220, 80, 80)
+        cast.label:text('Interrupted')
+    end
+    cast.done_at = ok and 0.3 or 0.8
+end
+
+-- called every 0.05s by the main loop
+local function cast_step(dt)
+    if cast.active then
+        -- Fast Cast makes real casts shorter; hold at 97% until the game says it's done
+        cast.elapsed = math.min(cast.elapsed + dt, cast.dur * 0.97)
+        cast_draw()
+    elseif cast.done_at then
+        cast.done_at = cast.done_at - dt
+        if cast.done_at <= 0 then
+            cast.done_at = nil
+            if not cast.testing then cast_show(false) end
+        end
+    end
+end
+
+---------------------------------------------------------------- target bar
+local tgt = {icons = {}}
+local debuffs = {}    -- debuffs[mob id] = {[status id] = {at, dur}}, landed by players
+local mbuffs = {}     -- mbuffs[mob id] = {[status id] = {at, dur}}, buffs the mob gave itself
+local mob_cast = {}   -- mob_cast[mob id] = {text, left}
+local mob_target = {} -- mob_target[mob id] = id of whoever the mob last acted on
+local aggro = {}      -- aggro[mob id] = wall.t when it last acted on your party
+C.DEBUFF_ICONS = 10
+
+local function create_target()
+    tgt.name = new_box('', 2)
+    tgt.name:bg_alpha(0) tgt.name:size(12) tgt.name:bold(true)
+    tgt.name:stroke_width(2) tgt.name:stroke_alpha(255)
+    tgt.bg = images.new({pos = {x = 0, y = 0}, size = {width = settings.tgt_w, height = 12},
+                         texture = {path = C.ICON_DIR .. 'white.png', fit = false}, draggable = false})
+    tgt.bg:color(15, 15, 22) tgt.bg:alpha(210)
+    tgt.fill = images.new({pos = {x = 0, y = 0}, size = {width = 1, height = 8},
+                           texture = {path = C.ICON_DIR .. 'white.png', fit = false}, draggable = false})
+    for _, k in ipairs({'pct', 'info', 'cast', 'dist'}) do
+        local b = new_box('', 1)
+        b:bg_alpha(0) b:size(10) b:stroke_width(2) b:stroke_alpha(255)
+        tgt[k] = b
+    end
+    tgt.cast:color(255, 170, 80)
+    tgt.cbg = images.new({pos = {x = 0, y = 0}, size = {width = settings.tgt_w, height = 6},
+                          texture = {path = C.ICON_DIR .. 'white.png', fit = false}, draggable = false})
+    tgt.cbg:color(15, 15, 22) tgt.cbg:alpha(210)
+    tgt.cfill = images.new({pos = {x = 0, y = 0}, size = {width = 1, height = 4},
+                            texture = {path = C.ICON_DIR .. 'white.png', fit = false}, draggable = false})
+    tgt.cfill:color(255, 150, 60)
+    for i = 1, C.DEBUFF_ICONS do
+        tgt.icons[i] = images.new({pos = {x = 0, y = 0}, size = {width = 22, height = 22},
+                                   texture = {path = C.ICON_DIR .. 'empty.png', fit = false}, draggable = false})
+    end
+    -- second row for the mob's own buffs, borders, and timers under each icon
+    tgt.bicons, tgt.dfr, tgt.bfr, tgt.dtm, tgt.btm = {}, {}, {}, {}, {}
+    tgt.dshow, tgt.bshow = {}, {}
+    local function frame(file)
+        return images.new({pos = {x = 0, y = 0}, size = {width = 24, height = 24},
+                           texture = {path = C.ICON_DIR .. file, fit = false}, draggable = false})
+    end
+    local function timer()
+        local b = new_box('', 0)
+        b:bg_alpha(0) b:size(8) b:stroke_width(2) b:stroke_alpha(255)
+        return b
+    end
+    for i = 1, C.DEBUFF_ICONS do
+        tgt.bicons[i] = images.new({pos = {x = 0, y = 0}, size = {width = 22, height = 22},
+                                    texture = {path = C.ICON_DIR .. 'empty.png', fit = false}, draggable = false})
+        tgt.dfr[i] = frame('frame_debuff.png')
+        tgt.bfr[i] = frame('frame_buff.png')
+        tgt.dtm[i] = timer()
+        tgt.btm[i] = timer()
+        tgt.btm[i]:color(255, 225, 130)
+    end
+    tgt.ehandle = new_box('Effects (drag)', 3)
+    tgt.ehandle:bg_color(16, 28, 72) tgt.ehandle:bg_alpha(215) tgt.ehandle:color(255, 225, 130)
+end
+
+local function target_place()
+    local x, y, w = settings.tgt.x, settings.tgt.y, settings.tgt_w
+    tgt.name:pos(x, y)
+    tgt.bg:pos(x, y + 22) tgt.bg:size(w, 12)
+    tgt.fill:pos(x + 2, y + 24)
+    tgt.pct:pos(x + w + 6, y + 18)
+    tgt.dist:pos(x, y + 36)
+    tgt.info:pos(x + 72, y + 36)
+    tgt.cast:pos(x, y + 52)
+    tgt.cbg:pos(x, y + 68)
+    tgt.cfill:pos(x + 1, y + 69)
+    for i = 1, C.DEBUFF_ICONS do tgt.icons[i]:pos(x + (i - 1) * 25, y + 70) end
+    tgt.icon_y = y + 70
+end
+
+local function target_show(on)
+    for _, o in ipairs({tgt.name, tgt.bg, tgt.fill, tgt.pct, tgt.info, tgt.dist}) do
+        if on then o:show() else o:hide() end
+    end
+    if not on then
+        tgt.cast:hide() tgt.cbg:hide() tgt.cfill:hide()
+        for i = 1, C.DEBUFF_ICONS do
+            tgt.icons[i]:hide() tgt.bicons[i]:hide() tgt.dfr[i]:hide() tgt.bfr[i]:hide()
+            tgt.dtm[i]:hide() tgt.btm[i]:hide()
+            tgt.dshow[i], tgt.bshow[i] = nil, nil
+        end
+        tgt.ehandle:hide()
+    end
+end
+
+local function in_party(id)
+    local party = windower.ffxi.get_party() or {}
+    for _, k in ipairs({'p0','p1','p2','p3','p4','p5','a10','a11','a12','a13','a14','a15','a20','a21','a22','a23','a24','a25'}) do
+        local m = party[k]
+        if m and m.mob and m.mob.id == id then return true end
+    end
+    return false
+end
+
+-- seconds left on an effect, or nil if its length isn't known
+local function status_left(e)
+    if not e or not e.dur then return nil end
+    return e.dur - (wall.t - e.at)
+end
+
+local function status_row(tbl, icons, frames, timers, shown, y, x0)
+    local list = {}
+    for id in pairs(tbl or {}) do list[#list + 1] = id end
+    table.sort(list)
+    local n = 0
+    for i = 1, C.DEBUFF_ICONS do
+        local id = list[i]
+        local path = id and game_icon('buff', id)
+        shown[i] = nil
+        if path then
+            n = n + 1
+            local x = x0 + (i - 1) * 25
+            icons[i]:path(path) icons[i]:pos(x, y) icons[i]:show()
+            frames[i]:pos(x - 1, y - 1) frames[i]:show()
+            shown[i] = id
+            local left = status_left(tbl[id])
+            if left and left > 0 then
+                timers[i]:text(left >= 60 and (math.floor(left / 60) .. 'm') or tostring(math.ceil(left)))
+                timers[i]:pos(x + 2, y + 22)
+                timers[i]:show()
+            else
+                timers[i]:hide()
+            end
+        else
+            icons[i]:hide() frames[i]:hide() timers[i]:hide()
+        end
+    end
+    return n
+end
+
+-- name of the target-bar icon under the mouse, for the tooltip
+local function status_tip(x, y)
+    if not visible or not settings.target then return nil end
+    local t = windower.ffxi.get_mob_by_target('t')
+    if not t then return nil end
+    for _, set in ipairs({{tgt.icons, tgt.dshow, debuffs, 'Debuff'}, {tgt.bicons, tgt.bshow, mbuffs, 'Enemy buff'}}) do
+        for i = 1, C.DEBUFF_ICONS do
+            local id = set[2][i]
+            if id and set[1][i]:hover(x, y) then
+                local b = res.buffs[id]
+                local text = (b and b.en or ('Status ' .. id)) .. '\n' .. set[4]
+                local left = status_left((set[3][t.id] or {})[id])
+                if left and left > 0 then text = text .. string.format(' - about %ds left', math.ceil(left)) end
+                return text
+            end
+        end
+    end
+end
+
+local function update_target()
+    if not visible or not settings.target then target_show(false) return end
+    local t = windower.ffxi.get_mob_by_target('t')
+    local me = windower.ffxi.get_player()
+    if G.moving and (not t or (me and t.id == me.id)) then
+        t = {id = -1, name = 'Target bar (drag name)', hpp = 75, distance = 100, spawn_type = 16}
+    end
+    if not t or (me and t.id == me.id) then target_show(false) return end
+    target_place()
+
+    -- name color like FFXIV: yellow = unclaimed, red = yours/party, purple = someone else
+    local is_mob = t.spawn_type == 16
+    if is_mob then
+        if not t.claim_id or t.claim_id == 0 then tgt.name:color(255, 225, 120)
+        elseif in_party(t.claim_id) then tgt.name:color(255, 90, 90)
+        else tgt.name:color(200, 130, 255) end
+    elseif t.spawn_type == 1 or t.spawn_type == 13 or t.spawn_type == 14 then tgt.name:color(130, 200, 255)
+    else tgt.name:color(150, 230, 150) end
+    tgt.name:text((G.marks[t.id] and ('[' .. G.marks[t.id] .. '] ') or '') .. (t.name or ''))
+
+    -- HP bar
+    local hpp = t.hpp or 0
+    local w = settings.tgt_w - 4
+    tgt.fill:size(math.max(1, math.floor(w * hpp / 100)), 8)
+    if hpp > 50 then tgt.fill:color(110, 210, 110)
+    elseif hpp > 25 then tgt.fill:color(235, 200, 80)
+    else tgt.fill:color(230, 80, 80) end
+    tgt.pct:text(hpp .. '%')
+
+    -- distance, colored by reach: green = melee, yellow = spells only, red = too far
+    local d = math.sqrt(t.distance or 0)
+    local size = t.model_size or 0
+    tgt.dist:text(string.format('%.1fy', d))
+    if d <= 4 + size then tgt.dist:color(120, 235, 120)
+    elseif d <= 21 + size then tgt.dist:color(240, 220, 110)
+    else tgt.dist:color(240, 110, 110) end
+
+    -- claim, and who the mob is going after (target's target)
+    local info = ''
+    if is_mob and t.claim_id and t.claim_id ~= 0 then
+        local c = windower.ffxi.get_mob_by_id(t.claim_id)
+        info = 'Claimed by ' .. (c and c.name or '?')
+    elseif is_mob then
+        info = 'Unclaimed'
+    end
+    local tt = mob_target[t.id] and windower.ffxi.get_mob_by_id(mob_target[t.id])
+    if tt and tt.name then info = info .. '   > ' .. tt.name end
+    tgt.info:text(info)
+    target_show(true)
+
+    -- what the mob is readying or casting
+    local mc = mob_cast[t.id]
+    local casting = mc and mc.left > 0
+    if casting then tgt.cast:text(mc.text) tgt.cast:show() else tgt.cast:hide() end
+    if casting and settings.mob_castbar and mc.total then
+        local done = math.max(0, math.min(1, 1 - mc.left / mc.total))
+        tgt.cbg:size(settings.tgt_w, 6)
+        tgt.cfill:size(math.max(1, math.floor((settings.tgt_w - 2) * done)), 4)
+        tgt.cbg:show() tgt.cfill:show()
+    else
+        tgt.cbg:hide() tgt.cfill:hide()
+    end
+    local dy = (casting and settings.mob_castbar and mc.total) and 8 or 0
+
+    -- debuffs (red border) on the first row, the mob's own buffs (gold border) below
+    local ex, y1 = settings.tgt.x, tgt.icon_y + dy
+    if settings.effects.own then ex, y1 = settings.effects.x, settings.effects.y + 22 end
+    local dl, bl = debuffs[t.id], mbuffs[t.id]
+    if G.moving then
+        dl = {[2] = {at = wall.t, dur = 60}, [4] = {at = wall.t}}
+        bl = {[37] = {at = wall.t, dur = 300}}
+        tgt.ehandle:text(settings.effects.own and 'Effects (drag)  right-click: back to target bar' or 'Effects (drag)')
+        tgt.ehandle:pos(ex, y1 - 22)
+        tgt.ehandle:show()
+    else
+        tgt.ehandle:hide()
+    end
+    local n = status_row(dl, tgt.icons, tgt.dfr, tgt.dtm, tgt.dshow, y1, ex)
+    status_row(bl, tgt.bicons, tgt.bfr, tgt.btm, tgt.bshow, n > 0 and (y1 + 36) or y1, ex)
+end
+
+-- count down mob casts (called every 0.1s)
+local function target_step(dt)
+    for id, mc in pairs(mob_cast) do
+        mc.left = mc.left - dt
+        if mc.left <= 0 then mob_cast[id] = nil end
+    end
+end
+
+-- messages that mean a spell or ability did not land
+C.RESISTED = {[75] = true, [85] = true, [156] = true, [284] = true, [653] = true,
+                  [654] = true, [655] = true, [656] = true, [106] = true}
+-- messages that name the status that landed (param = status id)
+C.INFLICTED = {[236] = true, [237] = true, [268] = true, [271] = true, [242] = true, [277] = true}
+
+-- skillchain messages: add_effect_message -> resulting property
+C.SC_MSG = {[288] = 'Light', [289] = 'Darkness', [290] = 'Gravitation', [291] = 'Fragmentation',
+                [292] = 'Distortion', [293] = 'Fusion', [294] = 'Compression', [295] = 'Liquefaction',
+                [296] = 'Induration', [297] = 'Reverberation', [298] = 'Transfixion', [299] = 'Scission',
+                [300] = 'Detonation', [301] = 'Impaction',
+                [385] = 'Light', [386] = 'Darkness', [387] = 'Gravitation', [388] = 'Fragmentation',
+                [389] = 'Distortion', [390] = 'Fusion', [391] = 'Compression', [392] = 'Liquefaction',
+                [393] = 'Induration', [394] = 'Reverberation', [395] = 'Transfixion', [396] = 'Scission',
+                [397] = 'Detonation', [398] = 'Impaction', [767] = 'Light', [768] = 'Darkness'}
+-- messages that say the target gained a status (param = status id)
+C.GAINS = {[186] = true, [194] = true, [205] = true, [230] = true, [266] = true, [280] = true, [319] = true}
+C.WS_MISSED = {[188] = true, [189] = true, [75] = true}
+
+local function track_action(act)
+    local actor = act.actor_id
+    local first = act.targets and act.targets[1]
+
+    -- who each mob is going after, and which mobs are fighting your party
+    if first and not in_party(actor) then
+        local cat = act.category
+        if cat == 1 or cat == 4 or cat == 7 or cat == 8 or cat == 11 then
+            mob_target[actor] = first.id
+            if in_party(first.id) then aggro[actor] = wall.t end
+        end
+    end
+
+    -- weapon skills from your party leave the mob "resonating" for a skillchain
+    if act.category == 3 and first and in_party(actor) then
+        local a = first.actions and first.actions[1]
+        if a and not C.WS_MISSED[a.message] then
+            local result = C.SC_MSG[a.add_effect_message or 0]
+            if result then
+                resonance[first.id] = {props = {result}, at = wall.t}
+            else
+                local ws = res.weapon_skills[act.param]
+                if ws then
+                    local props = {}
+                    for _, k in ipairs({'skillchain_a', 'skillchain_b', 'skillchain_c'}) do
+                        if ws[k] and ws[k] ~= '' then props[#props + 1] = ws[k] end
+                    end
+                    resonance[first.id] = {props = props, at = wall.t}
+                end
+            end
+        end
+    end
+
+    -- mob TP moves (category 7) and spells (category 8) starting
+    if act.category == 7 or act.category == 8 then
+        local a = act.targets and act.targets[1] and act.targets[1].actions and act.targets[1].actions[1]
+        if act.param == 24931 and a then
+            if act.category == 7 then
+                local ab = res.monster_abilities and res.monster_abilities[a.param]
+                if ab then mob_cast[actor] = {text = 'Readying ' .. ab.en, left = 3, total = 3} end
+            else
+                local sp = res.spells[a.param]
+                if sp then
+                    local ct = (sp.cast_time or 2) + 0.5
+                    mob_cast[actor] = {text = 'Casting ' .. sp.en, left = ct, total = ct}
+                end
+            end
+        elseif act.param == 28787 then
+            mob_cast[actor] = nil
+        end
+    elseif act.category == 4 or act.category == 11 then
+        mob_cast[actor] = nil
+    end
+
+    -- debuffs landed by any player (and trusts/pets) on monsters
+    local am = windower.ffxi.get_mob_by_id(actor)
+    local mob_actor = am and am.spawn_type == 16 and not in_party(actor)
+    local cat = act.category
+    if not mob_actor and (cat == 4 or cat == 3 or cat == 6 or cat == 14 or cat == 15) then
+        local sp = cat == 4 and res.spells[act.param] or nil
+        local ja = (cat == 6 or cat == 14 or cat == 15) and res.job_abilities[act.param] or nil
+        local dur = (sp and sp.duration) or (ja and ja.duration) or nil
+        for _, t in ipairs(act.targets or {}) do
+            local tm = windower.ffxi.get_mob_by_id(t.id)
+            if tm and tm.spawn_type == 16 then
+                for _, a in ipairs(t.actions or {}) do
+                    local st = nil
+                    if C.INFLICTED[a.message] then st = a.param
+                    elseif C.INFLICTED[a.add_effect_message or 0] then st = a.add_effect_param
+                    elseif sp and sp.status and sp.targets and sp.targets.Enemy and not C.RESISTED[a.message] then st = sp.status end
+                    if st and st > 0 then
+                        debuffs[t.id] = debuffs[t.id] or {}
+                        debuffs[t.id][st] = {at = wall.t, dur = dur}
+                    end
+                end
+            end
+        end
+    end
+
+    -- buffs a monster gives itself or another monster
+    if mob_actor and (cat == 4 or cat == 11) then
+        local sp = cat == 4 and res.spells[act.param] or nil
+        for _, t in ipairs(act.targets or {}) do
+            local tm = windower.ffxi.get_mob_by_id(t.id)
+            if tm and tm.spawn_type == 16 then
+                for _, a in ipairs(t.actions or {}) do
+                    local st = nil
+                    if C.GAINS[a.message] then st = a.param
+                    elseif sp and sp.status and sp.targets and sp.targets.Self and not sp.targets.Enemy
+                           and not C.RESISTED[a.message] then st = sp.status end
+                    if st and st > 0 then
+                        mbuffs[t.id] = mbuffs[t.id] or {}
+                        mbuffs[t.id][st] = {at = wall.t, dur = sp and sp.duration or nil}
+                    end
+                end
+            end
+        end
+    end
+end
+
+-- "effect wears off" and "defeated" messages
+windower.register_event('action message', function(actor_id, target_id, actor_index, target_index, message_id, p1, p2, p3)
+    if message_id == 204 or message_id == 206 then
+        if debuffs[target_id] then debuffs[target_id][p1] = nil end
+        if mbuffs[target_id] then mbuffs[target_id][p1] = nil end
+    elseif message_id == 6 or message_id == 20 or message_id == 97 or message_id == 113 then
+        debuffs[target_id] = nil
+        mbuffs[target_id] = nil
+        G.marks[target_id] = nil
+        mob_cast[target_id] = nil
+        mob_target[target_id] = nil
+        aggro[target_id] = nil
+        resonance[target_id] = nil
+        if focus_id == target_id then focus_id = nil end
+    end
+end)
+
+---------------------------------------------------------------- enemy list (like FFXIV's enmity list)
+C.ENEMY_ROWS = 8
+local en = {title = nil, rows = {}, bgs = {}, fills = {}, ids = {}}
+
+local function bar_image(w, h)
+    return images.new({pos = {x = 0, y = 0}, size = {width = w, height = h},
+                       texture = {path = C.ICON_DIR .. 'white.png', fit = false}, draggable = false})
+end
+
+local function create_enemies()
+    en.title = new_box('Enemies', 3)
+    en.title:bg_color(16, 28, 72) en.title:bg_alpha(220)
+    en.title:stroke_width(1) en.title:stroke_alpha(200)
+    for i = 1, C.ENEMY_ROWS do
+        en.bgs[i] = bar_image(170, 4)
+        en.bgs[i]:color(15, 15, 22) en.bgs[i]:alpha(210)
+        en.fills[i] = bar_image(1, 4)
+        en.marks = en.marks or {}
+        en.marks[i] = bar_image(5, 18)
+        local b = new_box('', 3)
+        b:bg_color(16, 28, 72) b:bg_alpha(170)
+        b:stroke_width(1) b:stroke_alpha(200)
+        en.rows[i] = b
+    end
+end
+
+local function enemies_show(on)
+    if not on then
+        en.title:hide()
+        for i = 1, C.ENEMY_ROWS do en.rows[i]:hide() en.bgs[i]:hide() en.fills[i]:hide() en.marks[i]:hide() end
+    end
+end
+
+local function update_enemies()
+    if not visible or not settings.enemy_list then enemies_show(false) return end
+    local me = windower.ffxi.get_mob_by_target('me')
+    if not me then enemies_show(false) return end
+    local cur = windower.ffxi.get_mob_by_target('t')
+    local list = {}
+    for _, m in pairs(windower.ffxi.get_mob_array()) do
+        if m.spawn_type == 16 and m.valid_target and (m.hpp or 0) > 0 then
+            local d = math.sqrt(m.distance or 0)
+            local mine = m.claim_id and m.claim_id ~= 0 and in_party(m.claim_id)
+            local hit_us = aggro[m.id] and (wall.t - aggro[m.id]) < 90
+            if d <= 50 and (mine or hit_us) then list[#list + 1] = {mob = m, dist = d} end
+        end
+    end
+    table.sort(list, function(a, b) return a.dist < b.dist end)
+
+    local x, y = settings.enemy.x, settings.enemy.y
+    if #list == 0 and G.moving then
+        en.title:text('Enemies (drag)') en.title:pos(x, y) en.title:show()
+        for i = 1, C.ENEMY_ROWS do en.rows[i]:hide() en.bgs[i]:hide() en.fills[i]:hide() en.marks[i]:hide() end
+        en.ids = {}
+        return
+    end
+    if #list == 0 then enemies_show(false) return end
+    en.title:text('Enemies (' .. #list .. ')')
+    en.title:pos(x, y)
+    en.title:show()
+    en.ids = {}
+    for i = 1, C.ENEMY_ROWS do
+        local e = list[i]
+        local b = en.rows[i]
+        if e then
+            local m = e.mob
+            en.ids[i] = m.id
+            local is_target = cur and cur.id == m.id
+            local mk = G.marks[m.id] and ('[' .. G.marks[m.id] .. ']') or ''
+            b:text(string.format('%s%-16s %3d%%', is_target and '> ' or '  ', (mk .. (m.name or '')):sub(1, 16), m.hpp or 0))
+            -- enmity marker: red = it's on you, yellow = on a party member, gray = no one yet
+            local on = mob_target[m.id]
+            if on == me.id then en.marks[i]:color(235, 60, 60)
+            elseif on and in_party(on) then en.marks[i]:color(240, 200, 60)
+            else en.marks[i]:color(120, 120, 130) end
+            en.marks[i]:pos(x - 7, y + 22 + (i - 1) * 24)
+            en.marks[i]:show()
+            if is_target then b:color(255, 235, 150) else b:color(235, 238, 248) end
+            local ry = y + 22 + (i - 1) * 24
+            b:pos(x, ry)
+            b:show()
+            en.bgs[i]:pos(x, ry + 18) en.bgs[i]:show()
+            local w = math.max(1, math.floor(170 * (m.hpp or 0) / 100))
+            en.fills[i]:size(w, 4) en.fills[i]:pos(x, ry + 18)
+            if (m.hpp or 0) > 50 then en.fills[i]:color(110, 210, 110)
+            elseif (m.hpp or 0) > 25 then en.fills[i]:color(235, 200, 80)
+            else en.fills[i]:color(230, 80, 80) end
+            en.fills[i]:show()
+        else
+            b:hide() en.bgs[i]:hide() en.fills[i]:hide() en.marks[i]:hide()
+        end
+    end
+end
+
+-- click a row to target that enemy; returns true if the click was on the list
+local function enemies_click(x, y)
+    if not settings.enemy_list then return false end
+    for i = 1, C.ENEMY_ROWS do
+        if en.ids[i] and en.rows[i]:hover(x, y) then
+            local m = windower.ffxi.get_mob_by_id(en.ids[i])
+            if m then set_target(m) end
+            return true
+        end
+    end
+    return false
+end
+
+---------------------------------------------------------------- focus target
+local fc = {grip = nil, name = nil, bg = nil, fill = nil}
+
+local function create_focus()
+    fc.grip = new_box('::', 3)
+    fc.grip:color(180, 180, 180)
+    fc.name = new_box('', 3)
+    fc.name:bg_color(40, 20, 60) fc.name:bg_alpha(200)
+    fc.name:stroke_width(1) fc.name:stroke_alpha(200)
+    fc.bg = bar_image(200, 6)
+    fc.bg:color(15, 15, 22) fc.bg:alpha(210)
+    fc.fill = bar_image(1, 6)
+end
+
+local function focus_show(on)
+    if not on then fc.grip:hide() fc.name:hide() fc.bg:hide() fc.fill:hide() end
+end
+
+local function update_focus()
+    if visible and settings.focus_bar and G.moving and not focus_id then
+        local x, y = settings.focus.x, settings.focus.y
+        fc.name:text('Focus bar (drag the :: grip)') fc.name:color(230, 200, 255)
+        fc.name:pos(x, y) fc.name:show()
+        fc.bg:pos(x, y + 22) fc.bg:show()
+        fc.fill:size(150, 6) fc.fill:pos(x, y + 22) fc.fill:show()
+        fc.grip:pos(x - 22, y) fc.grip:show()
+        return
+    end
+    if not visible or not settings.focus_bar or not focus_id then focus_show(false) return end
+    local m = windower.ffxi.get_mob_by_id(focus_id)
+    if not m or not m.valid_target or (m.hpp or 0) <= 0 then
+        focus_id = nil
+        focus_show(false)
+        return
+    end
+    local x, y = settings.focus.x, settings.focus.y
+    fc.name:text(string.format('Focus: %s%s   %d%%   %.1fy', G.marks[m.id] and ('[' .. G.marks[m.id] .. '] ') or '',
+        m.name or '', m.hpp or 0, math.sqrt(m.distance or 0)))
+    fc.name:color(230, 200, 255)
+    fc.name:pos(x, y)
+    fc.name:show()
+    fc.bg:pos(x, y + 22) fc.bg:show()
+    fc.fill:size(math.max(1, math.floor(200 * (m.hpp or 0) / 100)), 6)
+    fc.fill:pos(x, y + 22)
+    fc.fill:color(190, 130, 255)
+    fc.fill:show()
+    fc.grip:pos(x - 22, y)
+    if settings.locked and not G.moving then fc.grip:hide() else fc.grip:show() end
+end
+
+-- 'focus' key: focus your current target, or clear it if it's already the focus
+local function toggle_focus()
+    local t = windower.ffxi.get_mob_by_target('t')
+    local me = windower.ffxi.get_player()
+    if t and me and t.id ~= me.id and t.id ~= focus_id then
+        focus_id = t.id
+        msg('Focus: ' .. (t.name or '?'))
+    else
+        focus_id = nil
+    end
+    update_focus()
+end
+
+local function target_focus()
+    local m = focus_id and windower.ffxi.get_mob_by_id(focus_id)
+    if m then set_target(m) end
+end
+
+---------------------------------------------------------------- hide my name (Nameless addon)
+local function nameless_installed()
+    return windower.file_exists(windower.windower_path .. 'addons/nameless/nameless.lua')
+end
+
+-- load or unload Nameless to match the setting. Nameless shows your name
+-- again when it's unloaded.
+local function apply_nameless(announce)
+    if not nameless_installed() then return end
+    if settings.hide_my_name then
+        windower.send_command('lua load nameless')
+        if announce then msg('Your name is hidden.') end
+    else
+        windower.send_command('lua unload nameless')
+        if announce then msg('Your name is showing again.') end
+    end
+end
+
+---------------------------------------------------------------- move mode
+-- shows every box (with sample text when empty) so each can be dragged
+function G.set_move(on)
+    G.moving = on
+    if on then
+        cast.testing = true
+        cast_start('Cast bar (drag this text)', 600)
+        msg('Move mode: drag any box by its title, name or :: grip. //hy move again (or Options) when done.')
+    else
+        cast.testing = false
+        cast_end(true)
+        tgt.ehandle:hide()
+        config.save(settings)
+        msg('Move mode off. Positions saved.')
+    end
+    if refresh then refresh() end
+    update_target() update_enemies() update_focus() G.update_gauge() G.update_cd()
+end
+
+---------------------------------------------------------------- options window
+C.OPT_TABS = {'Keys', 'Bars', 'Targeting', 'Extras'}
+C.OPT_ROWS = 16
+local opt = {open = false, tab = 'Keys', scroll = 0, capture = nil,
+             tabs = {}, rows = {}, panel = nil, close = nil, up = nil, down = nil, info = nil, title = nil,
+             search = nil, filter = nil}
+
+-- every action that can have a key, in the order shown on the Keys tab
+local KEY_ACTIONS = {}
+for r = 1, C.MAX_ROWS do
+    for i = 1, C.SLOTS do
+        KEY_ACTIONS[#KEY_ACTIONS + 1] = {label = 'Row ' .. r .. ' slot ' .. i, src = 'row ' .. r .. ' slot ' .. i}
+    end
+end
+for _, a in ipairs({
+    {label = 'Target next',     src = 'target next'},
+    {label = 'Target previous', src = 'target prev'},
+    {label = 'Drop target',     src = 'target clear'},
+    {label = 'Row 1 next bar',  src = 'page up'},
+    {label = 'Row 1 prev bar',  src = 'page down'},
+    {label = 'Open editor',     src = 'editor'},
+    {label = 'Open options',    src = 'options'},
+    {label = 'Set focus target', src = 'focus'},
+    {label = 'Target focus',    src = 'focus target'},
+    {label = 'Hide all Hydaelyn', src = 'hide ui'},
+    {label = 'Item search',     src = 'items'},
+    {label = 'Mark target 1',   src = '//hy mark 1'},
+    {label = 'Mark target 2',   src = '//hy mark 2'},
+    {label = 'Mark target 3',   src = '//hy mark 3'},
+    {label = 'Clear target mark', src = '//hy mark clear'},
+    {label = 'Target next mark', src = '//hy mark next'},
+}) do KEY_ACTIONS[#KEY_ACTIONS + 1] = a end
+
+local function keys_for(src)
+    local out = {}
+    for combo, act in pairs(keymap) do
+        if act.src and act.src:lower() == src then out[#out + 1] = combo end
+    end
+    table.sort(out, function(a, b) return #a < #b or (#a == #b and a < b) end)
+    return out
+end
+
+local function clear_key(src)
+    for combo, act in pairs(keymap) do
+        if act.src and act.src:lower() == src then keymap[combo] = nil end
+    end
+    rebuild_key_index()
+    save_keys()
+    refresh()
+end
+
+-- one key per action: the new key replaces the old one, and takes the key
+-- away from whatever had it before
+local function assign_key(src, combo)
+    local old = keymap[combo]
+    if old and old.src and old.src:lower() ~= src then
+        msg(pretty_key(combo) .. ' was "' .. old.src .. '", now "' .. src .. '"')
+    end
+    for c, act in pairs(keymap) do
+        if act.src and act.src:lower() == src then keymap[c] = nil end
+    end
+    local act = parse_action(src)
+    act.src = src
+    keymap[combo] = act
+    rebuild_key_index()
+    save_keys()
+    refresh()
+end
+
+-- settings shown on the other tabs: label, value text, change(dir)
+local function cycle_num(key, lo, hi, step)
+    return function(dir)
+        local v = (tonumber(settings[key]) or lo) + dir * step
+        if v > hi then v = lo elseif v < lo then v = hi end
+        settings[key] = v
+    end
+end
+local function flip(key) return function() settings[key] = not settings[key] end end
+local function onoff(key) return function() return settings[key] and 'On' or 'Off' end end
+local function num(key) return function() return tostring(settings[key]) end end
+
+local OPT_ITEMS = {
+    Bars = {
+        {label = 'Rows on screen',      value = num('shown'),     change = cycle_num('shown', 1, C.MAX_ROWS, 1)},
+        {label = 'Row 1 shows bar',     value = function() return C.bar_name(row_base(1)) end, change = cycle_num('row1', 1, C.MAX_BARS, 1)},
+        {label = 'Row 2 shows bar',     value = function() return C.bar_name(row_base(2)) end, change = cycle_num('row2', 1, C.MAX_BARS, 1)},
+        {label = 'Row 3 shows bar',     value = function() return C.bar_name(row_base(3)) end, change = cycle_num('row3', 1, C.MAX_BARS, 1)},
+        {label = 'Row 4 shows bar',     value = function() return C.bar_name(row_base(4)) end, change = cycle_num('row4', 1, C.MAX_BARS, 1)},
+        {label = 'Row 5 shows bar',     value = function() return C.bar_name(row_base(5)) end, change = cycle_num('row5', 1, C.MAX_BARS, 1)},
+        {label = 'Icons',               value = onoff('icons'),   change = flip('icons')},
+        {label = 'Icon size',           value = num('icon_size'), change = cycle_num('icon_size', 24, 80, 4)},
+        {label = 'Names under icons',   value = onoff('names'),   change = flip('names')},
+        {label = 'Name size',           value = num('name_size'), change = cycle_num('name_size', 7, 16, 1)},
+        {label = 'FFXI status icons',   value = onoff('game_icons'), change = flip('game_icons')},
+        {label = 'Lock bars (no grips)', value = onoff('locked'), change = flip('locked')},
+    },
+    Targeting = {
+        {label = 'Tab picks',
+         value = function() return settings.tab_mode == 'nearest' and 'Nearest' or 'In front' end,
+         change = function() settings.tab_mode = settings.tab_mode == 'nearest' and 'front' or 'nearest' end},
+        {label = 'View cone (each side)', value = function() return settings.front_angle .. ' deg' end,
+         change = cycle_num('front_angle', 10, 180, 5)},
+        {label = 'Tab range',            value = function() return settings.range .. ' yalms' end,
+         change = cycle_num('range', 5, 50, 1)},
+        {label = 'Escape drops target',  value = onoff('esc_clear'),  change = flip('esc_clear')},
+        {label = 'Heals/buffs go to',
+         value = function() return settings.smart_heal and 'Target or me' or 'Party cursor' end,
+         change = flip('smart_heal')},
+        {label = 'Undo lock-on after Tab', value = onoff('tab_unlock'), change = flip('tab_unlock')},
+    },
+    Extras = {
+        {label = 'Cooldown timers',      value = onoff('cooldowns'), change = flip('cooldowns')},
+        {label = 'Gray out unusable',    value = onoff('dim'),       change = flip('dim')},
+        {label = 'Glow on missing buffs', value = onoff('reminders'), change = flip('reminders')},
+        {label = 'Cast bar',             value = onoff('castbar'),   change = flip('castbar')},
+        {label = 'Target bar',           value = onoff('target'),    change = flip('target')},
+        {label = 'Enemy list',           value = onoff('enemy_list'), change = flip('enemy_list')},
+        {label = 'Focus bar',            value = onoff('focus_bar'), change = flip('focus_bar')},
+        {label = 'WS ready / chain glow', value = onoff('ws_helper'), change = flip('ws_helper')},
+        {label = 'Queue during casts',   value = onoff('queue'),     change = flip('queue')},
+        {label = 'Fade out of combat',   value = onoff('combat_fade'), change = flip('combat_fade')},
+        {label = 'Faded bars show',      value = function() return settings.fade_alpha .. '%' end,
+         change = cycle_num('fade_alpha', 10, 80, 10)},
+        {label = 'Job gauge + SP ready', value = onoff('job_gauge'), change = flip('job_gauge')},
+        {label = 'Cooldown list',        value = onoff('cd_list'),   change = flip('cd_list')},
+        {label = 'Damage numbers',       value = onoff('flytext'),   change = flip('flytext')},
+        {label = 'Enemy cast bar',       value = onoff('mob_castbar'), change = flip('mob_castbar')},
+        {label = 'Hide my name',
+         value = function()
+             if not nameless_installed() then return 'Need Nameless' end
+             return settings.hide_my_name and 'On' or 'Off'
+         end,
+         change = function()
+             if not nameless_installed() then
+                 msg('Hide my name uses the Nameless addon. Put it in Windower4/addons/nameless/')
+                 msg('(github.com/gtkashi/nameless), then click this again.')
+                 return
+             end
+             settings.hide_my_name = not settings.hide_my_name
+             apply_nameless(true)
+         end},
+        {label = 'Queue wait after cast', value = function() return string.format('%.1fs', settings.queue_delay) end,
+         change = function(dir)
+             local v = (tonumber(settings.queue_delay) or 2.5) + dir * 0.5
+             if v > 4 then v = 0.5 elseif v < 0.5 then v = 4 end
+             settings.queue_delay = v
+         end},
+        {label = 'Move boxes (all)',
+         value = function() return G.moving and 'Moving' or 'Click' end,
+         change = function() G.set_move(not G.moving) end},
+        {label = 'Show cast bar to move it',
+         value = function() return cast.testing and 'Shown' or 'Click' end,
+         change = function()
+             cast.testing = not cast.testing
+             if cast.testing then cast_start('Cast bar (drag this text to move it)', 30) else cast_end(true) end
+         end},
+    },
+}
+
+local function create_options()
+    opt.panel = images.new({pos = {x = 0, y = 0}, size = {width = 400, height = 520},
+                            texture = {path = C.ICON_DIR .. 'panel.png', fit = false}, draggable = false})
+    opt.title = ffxi_title('Hydaelyn Options')
+    opt.search = ffxi_text(new_box('', 3))
+    opt.search:bg_color(8, 14, 36) opt.search:bg_alpha(235)
+    for i, t in ipairs(C.OPT_TABS) do opt.tabs[i] = ffxi_button(new_box(t, 4)) end
+    for i = 1, C.OPT_ROWS do opt.rows[i] = ffxi_text(new_box('', 3)) end
+    opt.close = ffxi_button(new_box(' X ', 4))
+    opt.close:bold(true)
+    opt.up   = ffxi_button(new_box(' Up ', 4))
+    opt.down = ffxi_button(new_box(' Down ', 4))
+    opt.info = ffxi_text(new_box('', 4))
+end
+
+local function options_show(on)
+    local all = {opt.panel, opt.title, opt.close, opt.up, opt.down, opt.info, opt.search}
+    for _, b in ipairs(opt.tabs) do all[#all + 1] = b end
+    for _, b in ipairs(opt.rows) do all[#all + 1] = b end
+    for _, b in ipairs(all) do if on then b:show() else b:hide() end end
+end
+
+local function opt_items()
+    local items = opt.tab == 'Keys' and KEY_ACTIONS or (OPT_ITEMS[opt.tab] or {})
+    if not opt.filter then return items end
+    local f, out = opt.filter:lower(), {}
+    for _, it in ipairs(items) do
+        if it.label:lower():find(f, 1, true) then out[#out + 1] = it end
+    end
+    return out
+end
+
+local function draw_options()
+    if not opt.open then return end
+    local x, y = settings.options.x, settings.options.y
+    opt.panel:pos(x - 10, y - 10)
+    opt.title:pos(x - 4, y - 6)
+    opt.close:pos(x + 352, y - 5)
+    local cx = x
+    for i, t in ipairs(C.OPT_TABS) do
+        opt.tabs[i]:text(' ' .. t .. ' ')
+        opt.tabs[i]:pos(cx, y + 30)
+        ffxi_tab(opt.tabs[i], t == opt.tab)
+        cx = cx + (#t + 2) * 7 + 14
+    end
+    local stext = opt.filter or ''
+    if typing == 'options' then
+        opt.search:text(string.format('%-46s', 'Find: ' .. stext .. '_'))
+        opt.search:color(255, 255, 255)
+    elseif stext ~= '' then
+        opt.search:text(string.format('%-46s', 'Find: ' .. stext))
+        opt.search:color(255, 235, 150)
+    else
+        opt.search:text(string.format('%-46s', 'Search...'))
+        opt.search:color(140, 150, 185)
+    end
+    opt.search:pos(x, y + 60)
+
+    local items = opt_items()
+    local max_scroll = math.max(0, #items - C.OPT_ROWS)
+    if opt.scroll > max_scroll then opt.scroll = max_scroll end
+    if opt.scroll < 0 then opt.scroll = 0 end
+    for r = 1, C.OPT_ROWS do
+        local it = items[opt.scroll + r]
+        local line = ''
+        local row = opt.rows[r]
+        row:bg_alpha(0)
+        row:color(235, 238, 248)
+        if it then
+            local val
+            if opt.tab == 'Keys' then
+                if opt.capture == it.src then
+                    val = 'press a key...'
+                    row:bg_color(80, 110, 190) row:bg_alpha(190) row:color(255, 255, 255)
+                else
+                    local ks = keys_for(it.src)
+                    local shown = {}
+                    for k = 1, math.min(2, #ks) do shown[#shown + 1] = pretty_key(ks[k]) end
+                    val = #shown > 0 and table.concat(shown, ' ') or '-'
+                end
+            else
+                val = it.value()
+            end
+            line = string.format('%-24s %14s', it.label, val)
+        end
+        row:text(string.format('%-39s', line))
+        row:pos(x, y + 90 + (r - 1) * 20)
+    end
+
+    local by = y + 90 + C.OPT_ROWS * 20 + 6
+    opt.up:pos(x, by)
+    opt.down:pos(x + 50, by)
+    local hint
+    if opt.tab == 'Keys' then
+        hint = opt.capture and 'Press the new key (with Shift/Ctrl/Alt if you want).\nEscape cancels. Backspace removes the key.'
+                            or 'Click an action, then press its new key.\nRight-click an action to remove its key.'
+    else
+        hint = 'Left-click a setting to change it.\nRight-click to go back.'
+    end
+    opt.info:text(hint)
+    opt.info:pos(x, by + 26)
+end
+
+local function options_open(on)
+    opt.open = on
+    opt.capture = nil
+    if not on and typing == 'options' then typing = nil end
+    if on then
+        opt.scroll = 0
+        options_show(true)
+        draw_options()
+    else
+        options_show(false)
+    end
+end
+
+local function options_toggle() options_open(not opt.open) end
+
+-- after a setting changes: save it and redraw what it affects
+local function options_changed()
+    config.save(settings)
+    icon_cache = {}
+    if not settings.target then target_show(false) end
+    if not settings.enemy_list then enemies_show(false) end
+    if not settings.focus_bar then focus_show(false) end
+    refresh()
+    apply_visible()
+    draw_options()
+end
+
+-- mouse inside the options window; returns true if it used the click
+local function options_mouse(type, x, y, delta)
+    if not opt.open then return false end
+    if type == 10 then
+        for _, b in ipairs(opt.rows) do
+            if b:hover(x, y) then
+                opt.scroll = opt.scroll + (delta > 0 and -3 or 3)
+                draw_options()
+                return true
+            end
+        end
+        return false
+    end
+    if type ~= 1 and type ~= 4 then return false end
+    local right = type == 4
+    if opt.close:hover(x, y) then options_open(false) return true end
+    if opt.search:hover(x, y) then
+        if right then opt.filter = nil opt.scroll = 0 typing = nil else typing = 'options' opt.capture = nil end
+        draw_options()
+        return true
+    end
+    for i, t in ipairs(C.OPT_TABS) do
+        if opt.tabs[i]:hover(x, y) then
+            opt.tab, opt.scroll, opt.capture = t, 0, nil
+            draw_options()
+            return true
+        end
+    end
+    if opt.up:hover(x, y) then opt.scroll = opt.scroll - C.OPT_ROWS draw_options() return true end
+    if opt.down:hover(x, y) then opt.scroll = opt.scroll + C.OPT_ROWS draw_options() return true end
+    local items = opt_items()
+    for r = 1, C.OPT_ROWS do
+        if opt.rows[r]:hover(x, y) then
+            local it = items[opt.scroll + r]
+            if it then
+                if opt.tab == 'Keys' then
+                    if right then
+                        clear_key(it.src)
+                        opt.capture = nil
+                    else
+                        opt.capture = (opt.capture == it.src) and nil or it.src
+                    end
+                    draw_options()
+                else
+                    it.change(right and -1 or 1)
+                    options_changed()
+                end
+            end
+            return true
+        end
+    end
+    -- clicks anywhere else on the panel do nothing but don't reach the game
+    return opt.panel:hover(x, y)
+end
+
+---------------------------------------------------------------- item search (like FFXIV's Search for Item)
+-- One window that finds an item in every bag you have: inventory, wardrobes,
+-- satchel/sack/case and your Mog House storage.
+C.BAGS = {
+    {key = 'inventory', name = 'Inventory', group = 'Carry', short = 'Inv'},
+    {key = 'temporary', name = 'Temporary', group = 'Carry', short = ''},
+    {key = 'satchel',   name = 'Satchel',   group = 'Carry', short = 'Satchel'},
+    {key = 'sack',      name = 'Sack',      group = 'Carry', short = 'Sack'},
+    {key = 'case',      name = 'Case',      group = 'Carry', short = 'Case'},
+    {key = 'wardrobe',  name = 'Wardrobe',  group = 'Wardrobe', short = 'W1'},
+    {key = 'wardrobe2', name = 'Wardrobe 2', group = 'Wardrobe', short = 'W2'},
+    {key = 'wardrobe3', name = 'Wardrobe 3', group = 'Wardrobe', short = 'W3'},
+    {key = 'wardrobe4', name = 'Wardrobe 4', group = 'Wardrobe', short = 'W4'},
+    {key = 'wardrobe5', name = 'Wardrobe 5', group = 'Wardrobe', short = 'W5'},
+    {key = 'wardrobe6', name = 'Wardrobe 6', group = 'Wardrobe', short = 'W6'},
+    {key = 'wardrobe7', name = 'Wardrobe 7', group = 'Wardrobe', short = 'W7'},
+    {key = 'wardrobe8', name = 'Wardrobe 8', group = 'Wardrobe', short = 'W8'},
+    {key = 'safe',      name = 'Mog Safe',  group = 'Mog House', short = 'Safe'},
+    {key = 'safe2',     name = 'Mog Safe 2', group = 'Mog House', short = 'Safe2'},
+    {key = 'storage',   name = 'Storage',   group = 'Mog House', short = 'Storage'},
+    {key = 'locker',    name = 'Mog Locker', group = 'Mog House', short = 'Locker'},
+    {key = 'recycle',   name = 'Recycle Bin', group = 'Bin', short = 'Bin'},
+}
+C.INV_TABS = {'All', 'Carry', 'Wardrobe', 'Mog House', 'Furniture', 'Bin'}
+C.FURNITURE_TYPES = {[10] = true, [12] = true, [14] = true}  -- furnishing, flowerpot, mannequin
+C.INV_ROWS = 16
+G.inv = {open = false, tab = 'All', filter = nil, scroll = 0, list = {}, sel = nil,
+         rows = {}, icons = {}, tabs = {}, built_at = -99}
+
+-- gathers every item you own into {id, name, total, where = {{bag name, count, group}}}
+function G.inv_build()
+    local all = windower.ffxi.get_items() or {}
+    local byid, list = {}, {}
+    G.inv.space = {}
+    for _, bag in ipairs(C.BAGS) do
+        local b = all[bag.key]
+        if type(b) == 'table' and b.enabled ~= false and bag.short ~= '' then
+            local used = 0
+            for _, it in pairs(b) do if type(it) == 'table' and (it.id or 0) > 0 then used = used + 1 end end
+            if (b.max or 0) > 0 then
+                G.inv.space[#G.inv.space + 1] = {group = bag.group, short = bag.short, used = used, max = b.max}
+            end
+        end
+        if type(b) == 'table' and b.enabled ~= false then
+            for _, it in pairs(b) do
+                if type(it) == 'table' and it.id and it.id > 0 and (it.count or 0) > 0 then
+                    local e = byid[it.id]
+                    if not e then
+                        local r = res.items[it.id]
+                        e = {id = it.id, name = r and r.en or ('Item ' .. it.id),
+                             long = r and r.enl or '', total = 0, where = {}, bags = {},
+                             furn = r and C.FURNITURE_TYPES[r.type] or false}
+                        byid[it.id] = e
+                        list[#list + 1] = e
+                    end
+                    e.total = e.total + it.count
+                    if not e.bags[bag.name] then
+                        e.bags[bag.name] = {name = bag.name, group = bag.group, count = 0}
+                        e.where[#e.where + 1] = e.bags[bag.name]
+                    end
+                    e.bags[bag.name].count = e.bags[bag.name].count + it.count
+                end
+            end
+        end
+    end
+    table.sort(list, function(a, b) return a.name:lower() < b.name:lower() end)
+    G.inv.list = list
+    G.inv.built_at = wall.t
+end
+
+-- items that match the tab and the search text
+function G.inv_shown()
+    local f = G.inv.filter and G.inv.filter:lower()
+    local out = {}
+    for _, e in ipairs(G.inv.list) do
+        local tab_ok = G.inv.tab == 'All' or (G.inv.tab == 'Furniture' and e.furn)
+        if not tab_ok and G.inv.tab ~= 'Furniture' then
+            for _, w in ipairs(e.where) do if w.group == G.inv.tab then tab_ok = true end end
+        end
+        if tab_ok and (not f or e.name:lower():find(f, 1, true) or e.long:lower():find(f, 1, true)) then
+            out[#out + 1] = e
+        end
+    end
+    return out
+end
+
+-- "Inv 72/80  Satchel 10/80 ..." for the bags on this tab, 2 lines at most
+function G.inv_space_text()
+    local tab = G.inv.tab
+    local parts = {}
+    for _, sp in ipairs(G.inv.space or {}) do
+        local show = (tab == sp.group) or ((tab == 'All' or tab == 'Furniture') and sp.group == 'Carry')
+        if show then
+            parts[#parts + 1] = sp.short .. ' ' .. sp.used .. '/' .. sp.max .. ((sp.max - sp.used <= 5) and '!' or '')
+        end
+    end
+    local lines, cur = {}, ''
+    for _, p in ipairs(parts) do
+        if #cur + #p + 2 > 46 then lines[#lines + 1] = cur cur = p
+        else cur = (cur == '' and p) or (cur .. '  ' .. p) end
+    end
+    if cur ~= '' then lines[#lines + 1] = cur end
+    while #lines > 2 do table.remove(lines) end
+    return table.concat(lines, '\n')
+end
+
+-- what a hotbar slot does with an item: use it, or for gear with charges
+-- (Warp Ring and friends) equip it, wait, then use it
+function G.inv_slot(e)
+    local r = res.items[e.id]
+    local name = e.name
+    if r and (r.category == 'Armor' or r.category == 'Weapon') then
+        local slot = nil
+        for k in pairs(r.slots or {}) do
+            if type(k) == 'number' and (not slot or k < slot) then slot = k end
+        end
+        local names = {[0] = 'main', 'sub', 'range', 'ammo', 'head', 'body', 'hands', 'legs', 'feet',
+                       'neck', 'waist', 'ear1', 'ear2', 'ring1', 'ring2', 'back'}
+        if slot and names[slot] then
+            local wait = tonumber(r.cast_delay) or 10
+            return {label = make_label(name),
+                    cmd = '/equip ' .. names[slot] .. ' "' .. name .. '" | /wait ' .. (wait + 1) ..
+                          ' | /item "' .. name .. '" <me>'}
+        end
+    end
+    local tg = '<me>'
+    if r and r.targets and (r.targets.Enemy or r.targets.Party or r.targets.Ally) then tg = pick_target(r.targets) end
+    return {label = make_label(name), cmd = '/item "' .. name .. '" ' .. tg}
+end
+
+function G.inv_create()
+    local v = G.inv
+    v.panel = images.new({pos = {x = 0, y = 0}, size = {width = 400, height = 520},
+                          texture = {path = C.ICON_DIR .. 'panel.png', fit = false}, draggable = false})
+    v.title = ffxi_title('Item Search')
+    v.close = ffxi_button(new_box(' X ', 4))
+    v.close:bold(true)
+    v.search = ffxi_text(new_box('', 3))
+    v.search:bg_color(8, 14, 36) v.search:bg_alpha(235)
+    for i, t in ipairs(C.INV_TABS) do v.tabs[i] = ffxi_button(new_box(t, 4)) end
+    for i = 1, C.INV_ROWS do
+        v.rows[i] = ffxi_text(new_box('', 3))
+        v.icons[i] = images.new({pos = {x = 0, y = 0}, size = {width = 18, height = 18},
+                                 texture = {path = C.ICON_DIR .. 'empty.png', fit = false}, draggable = false})
+    end
+    v.up   = ffxi_button(new_box(' Up ', 4))
+    v.down = ffxi_button(new_box(' Down ', 4))
+    v.info = ffxi_text(new_box('', 4))
+end
+
+function G.inv_show(on)
+    local v = G.inv
+    local all = {v.panel, v.title, v.close, v.search, v.up, v.down, v.info}
+    for _, b in ipairs(v.tabs) do all[#all + 1] = b end
+    for _, b in ipairs(v.rows) do all[#all + 1] = b end
+    for _, b in ipairs(all) do if on then b:show() else b:hide() end end
+    if not on then for _, b in ipairs(v.icons) do b:hide() end end
+end
+
+function G.inv_draw()
+    local v = G.inv
+    if not v.open then return end
+    local x, y = settings.items.x, settings.items.y
+    v.panel:pos(x - 10, y - 10)
+    v.title:pos(x - 4, y - 6)
+    v.close:pos(x + 352, y - 5)
+    local cx = x
+    for i, t in ipairs(C.INV_TABS) do
+        v.tabs[i]:pos(cx, y + 30)
+        ffxi_tab(v.tabs[i], t == v.tab)
+        cx = cx + #t * 7 + 14
+    end
+    local stext = v.filter or ''
+    if typing == 'items' then
+        v.search:text(string.format('%-46s', 'Find: ' .. stext .. '_')) v.search:color(255, 255, 255)
+    elseif stext ~= '' then
+        v.search:text(string.format('%-46s', 'Find: ' .. stext)) v.search:color(255, 235, 150)
+    else
+        v.search:text(string.format('%-46s', 'Click here and type an item name...')) v.search:color(140, 150, 185)
+    end
+    v.search:pos(x, y + 60)
+
+    local shown = G.inv_shown()
+    local max_scroll = math.max(0, #shown - C.INV_ROWS)
+    if v.scroll > max_scroll then v.scroll = max_scroll end
+    if v.scroll < 0 then v.scroll = 0 end
+    for r = 1, C.INV_ROWS do
+        local e = shown[v.scroll + r]
+        local row = v.rows[r]
+        local ry = y + 90 + (r - 1) * 20
+        if e then
+            local places = {}
+            for _, w in ipairs(e.where) do places[#places + 1] = w.name end
+            local where = table.concat(places, ', ')
+            if #where > 14 then where = where:sub(1, 13) .. '~' end
+            row:text(string.format('%-20s %5s %-14s', e.name:sub(1, 20), 'x' .. e.total, where))
+            local path = game_icon('item', e.id)
+            if path then v.icons[r]:path(path) v.icons[r]:pos(x, ry + 1) v.icons[r]:show() else v.icons[r]:hide() end
+        else
+            row:text(string.format('%-41s', ''))
+            v.icons[r]:hide()
+        end
+        row:pos(x + 22, ry)
+        if e and v.sel == e.id then
+            row:bg_color(80, 110, 190) row:bg_alpha(190) row:color(255, 255, 255)
+        else
+            row:bg_alpha(0) row:color(235, 238, 248)
+        end
+    end
+
+    local by = y + 90 + C.INV_ROWS * 20 + 8
+    v.up:pos(x, by)
+    v.down:pos(x + 50, by)
+    -- details of the picked item: every bag it's in
+    local text
+    local pick
+    for _, e in ipairs(v.list) do if e.id == v.sel then pick = e end end
+    if pick then
+        local parts = {}
+        for _, w in ipairs(pick.where) do parts[#parts + 1] = w.name .. ' ' .. w.count end
+        local line = table.concat(parts, ', ')
+        if #line > 46 then line = line:sub(1, 45) .. '~' end
+        text = pick.name:sub(1, 30) .. '  (' .. pick.total .. ' total)\n' .. line
+    else
+        text = string.format('%d found. Click for details, drag to a hotbar.', #shown)
+    end
+    local sp = G.inv_space_text()
+    if sp ~= '' then text = text .. '\n' .. sp end
+    v.info:text(text)
+    v.info:pos(x, by + 26)
+end
+
+function G.inv_open(on)
+    local v = G.inv
+    v.open = on
+    if not on and typing == 'items' then typing = nil end
+    if on then
+        G.inv_build()
+        v.scroll, v.sel = 0, nil
+        G.inv_show(true)
+        G.inv_draw()
+    else
+        G.inv_show(false)
+    end
+end
+
+-- mouse in the item search window; returns true if it used the event
+function G.inv_mouse(type, x, y, delta)
+    local v = G.inv
+    if not v.open then return false end
+    if type == 10 then
+        if v.panel:hover(x, y) then
+            v.scroll = v.scroll + (delta > 0 and -3 or 3)
+            G.inv_draw()
+            return true
+        end
+        return false
+    end
+    if type ~= 1 and type ~= 4 then return false end
+    local right = type == 4
+    if v.close:hover(x, y) then G.inv_open(false) return true end
+    if v.search:hover(x, y) then
+        if right then v.filter, v.scroll = nil, 0 typing = nil else typing = 'items' end
+        G.inv_draw()
+        return true
+    end
+    for i, t in ipairs(C.INV_TABS) do
+        if v.tabs[i]:hover(x, y) then v.tab, v.scroll = t, 0 G.inv_draw() return true end
+    end
+    if v.up:hover(x, y) then v.scroll = v.scroll - C.INV_ROWS G.inv_draw() return true end
+    if v.down:hover(x, y) then v.scroll = v.scroll + C.INV_ROWS G.inv_draw() return true end
+    local shown = G.inv_shown()
+    for r = 1, C.INV_ROWS do
+        if v.rows[r]:hover(x, y) or v.icons[r]:hover(x, y) then
+            local e = shown[v.scroll + r]
+            if e then
+                v.sel = e.id
+                if not right then v.press = {e = e, x = x, y = y, moved = false} end
+            end
+            G.inv_draw()
+            return true
+        end
+    end
+    return v.panel:hover(x, y)
+end
+
+---------------------------------------------------------------- show / hide
+local hide_zone, hide_cut = false, false   -- zoning, cutscene
+local ghost = nil                          -- label that follows the mouse while dragging
+
+local function show(on)
+    visible = on
+    local n = shown_count()
+    for r = 1, C.MAX_ROWS do
+        local row = rows[r]
+        local vis = on and r <= n
+        for i = 1, C.SLOTS do
+            if vis then row.slots[i]:show() else row.slots[i]:hide() end
+            local iv = vis and settings.icons
+            if iv then row.icons[i]:show() row.frames[i]:show() else row.icons[i]:hide() row.frames[i]:hide() end
+            if iv and settings.names then row.names[i]:show() else row.names[i]:hide() end
+            row.glows[i]:hide()
+            row.cds[i]:hide()
+            row.counts[i]:hide()
+            slot_state[r .. ':' .. i] = nil
+        end
+        if vis and not settings.locked then row.grip:show() else row.grip:hide() end
+    end
+    if not on then
+        if tip then tip:hide() end
+        if ghost then ghost:hide() end
+        cast_show(false)
+        target_show(false)
+        enemies_show(false)
+        focus_show(false)
+        G.hide_all()
+        if editor.open then editor.open = false editor_show(false) end
+        if opt.open then options_open(false) end
+        if G.inv.open then G.inv_open(false) end
+    elseif cast.active then
+        cast_show(true)
+    end
+end
+
+apply_visible = function()
+    local info = windower.ffxi.get_info()
+    show(info.logged_in and not hide_zone and not hide_cut and not hide_user)
+end
+
+---------------------------------------------------------------- mouse helpers
+local function slot_hover(r, i, x, y)
+    if settings.icons then return rows[r].icons[i]:hover(x, y) end
+    return rows[r].slots[i]:hover(x, y)
+end
+
+local function slot_at(x, y)
+    for r = 1, shown_count() do
+        for i = 1, C.SLOTS do
+            if slot_hover(r, i, x, y) then return r, i end
+        end
+    end
+end
+
+local function swap(b1, i1, b2, i2)
+    ensure_bar(b1) ensure_bar(b2)
+    bars[b1][i1], bars[b2][i2] = bars[b2][i2], bars[b1][i1]
+    save_bars()
+    refresh()
+end
+
+local function update_tip(x, y)
+    local r, i = slot_at(x, y)
+    if r then
+        local text = tooltip_text((bars[row_bar(r)] or {})[i])
+        if text and text ~= '' then
+            tip:text(text)
+            tip:pos(x + 16, y - 20 - 16 * select(2, text:gsub('\n', '')))
+            tip:show()
+            return
+        end
+    end
+    local stext = status_tip(x, y)
+    if stext then
+        tip:text(stext)
+        tip:pos(x + 16, y - 36)
+        tip:show()
+        return
+    end
+    tip:hide()
+end
+
+---------------------------------------------------------------- mouse
+local swallow_up = false
+local drag = nil        -- moving a row or the cast bar
+local press = nil       -- pressed a hotbar slot in the editor
+local list_press = nil  -- pressed an action in the editor list
+
+windower.register_event('mouse', function(type, x, y, delta, blocked)
+    C.mx, C.my = x, y
+    if not visible then return end
+
+    -- dragging an item from Item Search onto a hotbar slot
+    if G.inv.press then
+        local ip = G.inv.press
+        if type == 0 then
+            if math.abs(x - ip.x) > 6 or math.abs(y - ip.y) > 6 then ip.moved = true end
+            if ip.moved then
+                ghost:text(ip.e.name)
+                ghost:pos(x + 12, y + 12)
+                ghost:show()
+            end
+            return true
+        elseif type == 2 then
+            G.inv.press = nil
+            ghost:hide()
+            swallow_up = false
+            if ip.moved then
+                local hr, hi = slot_at(x, y)
+                if hr then
+                    local sl = G.inv_slot(ip.e)
+                    assign(row_bar(hr), hi, {label = sl.label, cmd = sl.cmd})
+                    msg(ip.e.name .. ' -> row ' .. hr .. ' slot ' .. hi)
+                end
+            end
+            return true
+        end
+    end
+
+    -- moving a bar or the cast bar by its grip
+    if drag then
+        if type == 0 then
+            if drag.kind == 'row' then
+                local p = bar_pos(drag.row)
+                p.x, p.y = x - drag.dx, y - drag.dy
+                draw_row(drag.row)
+            elseif drag.kind == 'target' then
+                settings.tgt.x, settings.tgt.y = x - drag.dx, y - drag.dy
+                target_place()
+            elseif drag.kind == 'editor' then
+                settings.editor.x, settings.editor.y = x - drag.dx, y - drag.dy
+                draw_editor()
+            elseif drag.kind == 'items' then
+                settings.items.x, settings.items.y = x - drag.dx, y - drag.dy
+                G.inv_draw()
+            elseif drag.kind == 'options' then
+                settings.options.x, settings.options.y = x - drag.dx, y - drag.dy
+                draw_options()
+            elseif drag.kind == 'enemy' then
+                settings.enemy.x, settings.enemy.y = x - drag.dx, y - drag.dy
+                update_enemies()
+            elseif drag.kind == 'focus' then
+                settings.focus.x, settings.focus.y = x - drag.dx, y - drag.dy
+                update_focus()
+            elseif drag.kind == 'gauge' then
+                settings.gauge.x, settings.gauge.y = x - drag.dx, y - drag.dy
+                G.update_gauge()
+            elseif drag.kind == 'effects' then
+                settings.effects.x, settings.effects.y = x - drag.dx, y - drag.dy
+                settings.effects.own = true
+                update_target()
+            elseif drag.kind == 'cdlist' then
+                settings.cdlist.x, settings.cdlist.y = x - drag.dx, y - drag.dy
+                G.update_cd()
+            else
+                settings.cast.x, settings.cast.y = x - drag.dx, y - drag.dy
+                cast_place()
+            end
+            return true
+        elseif type == 2 then
+            drag = nil
+            config.save(settings)
+            return true
+        end
+    end
+
+    -- dragging a slot or a list action in the editor
+    if press or list_press then
+        local src = press or list_press
+        if type == 0 then
+            if math.abs(x - src.x) > 6 or math.abs(y - src.y) > 6 then src.moved = true end
+            if src.moved and src.label and src.label ~= '' then
+                ghost:text(src.label)
+                ghost:pos(x + 12, y + 12)
+                ghost:show()
+            end
+            return true
+        elseif type == 2 then
+            ghost:hide()
+            local hr, hi = slot_at(x, y)
+            if press then
+                local p = press
+                press = nil
+                if hr then
+                    local hb = row_bar(hr)
+                    if p.moved and (hb ~= p.b or hi ~= p.i) then
+                        swap(p.b, p.i, hb, hi)
+                    elseif not p.moved and editor.selected then
+                        assign(hb, hi, editor.list[editor.selected])
+                    end
+                end
+            else
+                local lp = list_press
+                list_press = nil
+                local e = editor.list[lp.li]
+                if hr then
+                    assign(row_bar(hr), hi, e)
+                elseif not lp.moved and e and e.kind == 'Trust' then
+                    -- clicking a trust calls it
+                    windower.send_command('input ' .. e.cmd)
+                end
+            end
+            return true
+        end
+    end
+
+    if blocked then return end
+    if type == 0 then update_tip(x, y) return end
+
+    -- clicking outside the search box stops typing
+    if typing and (type == 1 or type == 4) then
+        local box = (typing == 'editor') and ed.search or (typing == 'items' and G.inv.search) or opt.search
+        if not box:hover(x, y) then
+            typing = nil
+            if editor.open then draw_editor() end
+            if opt.open then draw_options() end
+            G.inv_draw()
+        end
+    end
+
+    -- drag the editor or options window by its title bar
+    if type == 1 then
+        if G.inv.open and G.inv.title:hover(x, y) and not G.inv.close:hover(x, y) then
+            drag = {kind = 'items', dx = x - settings.items.x, dy = y - settings.items.y}
+            return true
+        end
+        if opt.open and opt.title:hover(x, y) and not opt.close:hover(x, y) then
+            drag = {kind = 'options', dx = x - settings.options.x, dy = y - settings.options.y}
+            return true
+        end
+        if editor.open and ed.title:hover(x, y) and not ed.close:hover(x, y) then
+            drag = {kind = 'editor', dx = x - settings.editor.x, dy = y - settings.editor.y}
+            return true
+        end
+    end
+
+    -- item search, then the options window, get first go at clicks inside them
+    if G.inv_mouse(type, x, y, delta) then
+        if type == 1 or type == 4 then swallow_up = true end
+        return true
+    end
+    if options_mouse(type, x, y, delta) then
+        if type == 1 or type == 4 then swallow_up = true end
+        return true
+    end
+
+    -- mouse wheel scrolls the editor list
+    if type == 10 and editor.open then
+        for _, b in ipairs(ed.rows) do
+            if b:hover(x, y) then
+                editor.scroll = editor.scroll + (delta > 0 and -3 or 3)
+                draw_editor()
+                return true
+            end
+        end
+        return
+    end
+
+    if (type == 2 or type == 5) and swallow_up then
+        swallow_up = false
+        return true
+    end
+
+    if type ~= 1 and type ~= 4 then return end
+    local right = type == 4
+
+    -- right-click the effects handle: put the icons back under the target bar
+    if right and G.moving and tgt.ehandle:visible() and tgt.ehandle:hover(x, y) then
+        settings.effects.own = false
+        config.save(settings)
+        update_target()
+        return true
+    end
+
+    -- drag grips (always allowed in move mode, even with bars locked)
+    if not right and G.moving and tgt.ehandle:visible() and tgt.ehandle:hover(x, y) then
+        local ex = settings.effects.own and settings.effects.x or settings.tgt.x
+        local ey = settings.effects.own and settings.effects.y or (tgt.icon_y - 22)
+        drag = {kind = 'effects', dx = x - ex, dy = y - ey}
+        return true
+    end
+    if not right and (not settings.locked or G.moving) then
+        for r = 1, shown_count() do
+            if rows[r].grip:hover(x, y) then
+                local p = bar_pos(r)
+                drag = {kind = 'row', row = r, dx = x - p.x, dy = y - p.y}
+                return true
+            end
+        end
+        if settings.enemy_list and en.title:hover(x, y) then
+            drag = {kind = 'enemy', dx = x - settings.enemy.x, dy = y - settings.enemy.y}
+            return true
+        end
+        if settings.focus_bar and focus_id and fc.grip:hover(x, y) then
+            drag = {kind = 'focus', dx = x - settings.focus.x, dy = y - settings.focus.y}
+            return true
+        end
+        if settings.job_gauge and G.gauge.title:visible() and G.gauge.title:hover(x, y) then
+            drag = {kind = 'gauge', dx = x - settings.gauge.x, dy = y - settings.gauge.y}
+            return true
+        end
+        if settings.cd_list and G.cd.title:visible() and G.cd.title:hover(x, y) then
+            drag = {kind = 'cdlist', dx = x - settings.cdlist.x, dy = y - settings.cdlist.y}
+            return true
+        end
+        if settings.target and tgt.name:hover(x, y) then
+            drag = {kind = 'target', dx = x - settings.tgt.x, dy = y - settings.tgt.y}
+            return true
+        end
+        if cast.testing and cast.label:hover(x, y) then
+            drag = {kind = 'cast', dx = x - settings.cast.x, dy = y - settings.cast.y}
+            return true
+        end
+    end
+
+    -- enemy list rows and the focus bar target on click
+    if not right and enemies_click(x, y) then swallow_up = true return true end
+    if not right and focus_id and settings.focus_bar and fc.name:hover(x, y) then
+        target_focus()
+        swallow_up = true
+        return true
+    end
+
+    -- hotbar slots
+    local hr, hi = slot_at(x, y)
+    if hr then
+        local b = row_bar(hr)
+        if editor.open then
+            if right then
+                swallow_up = true
+                assign(b, hi, nil)
+            else
+                local sl = (bars[b] or {})[hi]
+                press = {b = b, i = hi, x = x, y = y, moved = false, label = sl and sl.label}
+            end
+        elseif not right then
+            swallow_up = true
+            use_slot(b, hi)
+        else
+            swallow_up = true
+        end
+        tip:hide()
+        return true
+    end
+
+    if not editor.open or right then return end
+
+    -- editor controls
+    for i, c in ipairs(C.CATS) do
+        if ed.cats[i]:hover(x, y) then
+            editor.cat, editor.scroll = c, 0
+            draw_editor() swallow_up = true return true
+        end
+    end
+    if ed.search:hover(x, y) then
+        if right then editor.filter = nil editor.scroll = 0 typing = nil else typing = 'editor' end
+        draw_editor() swallow_up = true return true
+    end
+    if ed.macro:hover(x, y) then
+        editor.macro = not editor.macro
+        if editor.macro then
+            msg('Macro on: actions you put on a filled slot are added after it, ' .. settings.macro_wait ..
+                's apart. //hy macrowait <sec> changes the wait.')
+        end
+        draw_editor() swallow_up = true return true
+    end
+    if ed.prev:hover(x, y) or ed.next:hover(x, y) then
+        page(1, ed.next:hover(x, y) and 1 or -1)
+        draw_editor() swallow_up = true return true
+    end
+    if ed.done:hover(x, y) or ed.close:hover(x, y) then
+        open_editor(false) swallow_up = true return true
+    end
+    if ed.up:hover(x, y) then
+        editor.scroll = editor.scroll - C.ROWS
+        draw_editor() swallow_up = true return true
+    end
+    if ed.down:hover(x, y) then
+        editor.scroll = editor.scroll + C.ROWS
+        draw_editor() swallow_up = true return true
+    end
+    local idx = shown_list()
+    for r = 1, C.ROWS do
+        if ed.rows[r]:hover(x, y) or ed.icons[r]:hover(x, y) then
+            local li = idx[editor.scroll + r]
+            if li then
+                editor.selected = li
+                list_press = {li = li, label = editor.list[li].label, x = x, y = y, moved = false}
+            end
+            draw_editor()
+            return true
+        end
+    end
+end)
+
+---------------------------------------------------------------- keyboard
+local function run_action(act)
+    if act.kind == 'row' then use_slot(row_base(act.row), act.slot)
+    elseif act.kind == 'bar' then use_slot(act.bar, act.slot)
+    elseif act.kind == 'target' then cycle_target(act.dir)
+    elseif act.kind == 'editor' then
+        open_editor(not editor.open)
+    elseif act.kind == 'options' then
+        options_toggle()
+    elseif act.kind == 'focus' then
+        toggle_focus()
+    elseif act.kind == 'focustarget' then
+        target_focus()
+    elseif act.kind == 'items' then
+        G.inv_open(not G.inv.open)
+    elseif act.kind == 'hideui' then
+        hide_user = not hide_user
+        apply_visible()
+    elseif act.kind == 'untarget' then
+        clear_target()
+    elseif act.kind == 'page' then page(1, act.dir)
+    elseif act.kind == 'cmd' then
+        C.run(act.cmd)
+    end
+end
+
+windower.register_event('keyboard', function(dik, pressed, flags, blocked)
+    -- a key whose press Hydaelyn kept from the game: keep its release too, even if
+    -- typing has ended since (otherwise FFXI sees a stray Enter/Escape release)
+    if not pressed and held[dik] then
+        held[dik] = nil
+        if dik == C.DIK_LSHIFT or dik == C.DIK_RSHIFT then shift = false refresh() end
+        if dik == C.DIK_LCTRL or dik == C.DIK_RCTRL then ctrl = false refresh() end
+        if dik == C.DIK_LALT or dik == C.DIK_RALT then alt = false refresh() end
+        return true
+    end
+
+    -- Shift/Ctrl/Alt: tracked for Hydaelyn; kept from the game while you type in a
+    -- search box or pick a key in Options (Ctrl/Alt alone open FFXI's macro bar)
+    local mod = (dik == C.DIK_LSHIFT or dik == C.DIK_RSHIFT) and 'shift' or
+                (dik == C.DIK_LCTRL or dik == C.DIK_RCTRL) and 'ctrl' or
+                (dik == C.DIK_LALT or dik == C.DIK_RALT) and 'alt' or nil
+    if mod then
+        if mod == 'shift' and shift ~= pressed then shift = pressed refresh() end
+        if mod == 'ctrl' and ctrl ~= pressed then ctrl = pressed refresh() end
+        if mod == 'alt' and alt ~= pressed then alt = pressed refresh() end
+        if pressed and (typing or opt.capture) then
+            held[dik] = true
+            return true
+        end
+        return
+    end
+
+    -- typing in a search box: keys go to the box, not the game
+    if typing then
+        if not pressed then
+            if held[dik] then held[dik] = nil return true end
+            return
+        end
+        held[dik] = true
+        local who = typing
+        local cur = (who == 'editor') and (editor.filter or '') or (who == 'items' and (G.inv.filter or '')) or (opt.filter or '')
+        if dik == 1 or dik == 28 or dik == 156 then      -- Escape / Enter: stop typing
+            typing = nil
+        elseif dik == 14 then                             -- Backspace
+            cur = cur:sub(1, -2)
+        elseif dik == 57 then
+            cur = cur .. ' '
+        else
+            local name = C.DIK_NAME[dik]
+            local ch = name and (#name == 1 and name or (name == 'minus' and '-') or nil)
+            if ch then cur = cur .. ch end
+        end
+        if cur == '' then cur = nil end
+        if who == 'editor' then editor.filter, editor.scroll = cur, 0
+        elseif who == 'items' then G.inv.filter, G.inv.scroll, G.inv.sel = cur, 0, nil
+        else opt.filter, opt.scroll = cur, 0 end
+        if editor.open then draw_editor() end
+        if opt.open then draw_options() end
+        G.inv_draw()
+        return true
+    end
+
+    -- Options window is waiting for a new key
+    if opt.capture then
+        if not pressed then
+            if held[dik] then held[dik] = nil return true end
+            return
+        end
+        held[dik] = true
+        if dik == 1 then                      -- Escape: cancel
+            opt.capture = nil
+        elseif dik == 14 then                 -- Backspace: remove the key
+            clear_key(opt.capture)
+            opt.capture = nil
+        elseif C.DIK_NAME[dik] then
+            local combo = (ctrl and 'ctrl+' or '') .. (alt and 'alt+' or '') .. (shift and 'shift+' or '') .. C.DIK_NAME[dik]
+            assign_key(opt.capture, combo)
+            opt.capture = nil
+        end
+        draw_options()
+        return true
+    end
+    -- Escape while locked on: release the lock, then clear (see clear_target)
+    if dik == 1 and settings.esc_clear then
+        if not pressed then
+            if held[1] then held[1] = nil return true end
+            return
+        end
+        if blocked or held[1] then return held[1] and true or nil end
+        local info = windower.ffxi.get_info()
+        if info.logged_in and not info.chat_open and not info.menu_open and not hide_cut then
+            local p = windower.ffxi.get_player()
+            if p and p.target_locked and windower.ffxi.get_mob_by_target('t') then
+                -- locked on: Escape alone won't drop it, so release the lock first
+                held[1] = true
+                clear_target()
+                return true
+            end
+        end
+        return
+    end
+
+    local name = C.DIK_NAME[dik]
+    if not name then return end
+    if not pressed then
+        if held[dik] then held[dik] = nil return true end
+        return
+    end
+    if blocked then return end
+
+    local info = windower.ffxi.get_info()
+    if not info.logged_in or info.chat_open or hide_zone or hide_cut then return end
+
+    local combo = (ctrl and 'ctrl+' or '') .. (alt and 'alt+' or '') .. (shift and 'shift+' or '') .. name
+    local act = keymap[combo]
+    if not act then return end
+    if held[dik] then return true end   -- ignore key repeat
+    held[dik] = true
+    run_action(act)
+    return true
+end)
+
+---------------------------------------------------------------- commands
+C.HELP = {
+    '//hy edit  - open or close the editor (drag actions onto slots, drag slots to swap)',
+    '//hy options  - keys, bars, targeting and extras in one window (or press O)',
+    '//hy focus  - focus your target (F) | //hy hideui  - hide everything (Scroll Lock)',
+    '//hy find <text>  - filter the editor list',
+    '//hy set <bar> <slot> <action name>  - e.g. //hy set 2 1 cure iv',
+    '//hy label <bar> <slot> <text> | //hy clear <bar> <slot>',
+    '//hy page <row> <bar> | //hy page up|down  - which bar a row shows (bars 1-10)',
+    '//hy show 1-5  - how many rows on screen | //hy lock | //hy unlock',
+    '//hy cooldowns | dim | reminders | castbar  on|off',
+    '//hy tab front|nearest | //hy frontangle <deg> | //hy range <yalms> | //hy untarget | //hy esc on|off | //hy tabunlock on|off',
+    '//hy move  - show every box so you can drag it (again to finish)',
+    '//hy items [name]  - item search: every bag, wardrobe and Mog House storage',
+    '//hy mark 1-9 | clear | clearall | next  - kill-order marks on enemies',
+    '//hy macrowait <sec>  - wait between actions in macros the editor builds',
+    '//hy casttest  - show the cast bar so you can drag it | //hy castwidth <px>',
+    '//hy target on|off  - target bar (drag its name to move) | //hy targetwidth <px>',
+    '//hy icons | names | gameicons on|off | //hy iconsize <px> | //hy namesize <n> | //hy iconlist',
+    '//hy reload (bars and keys.lua) | //hy new [char] | //hy which',
+    '//hy pos <x> <y> [row] | //hy editpos <x> <y>',
+}
+
+local function toggle(key, arg)
+    local a = arg and arg:lower()
+    if a == 'on' then settings[key] = true elseif a == 'off' then settings[key] = false
+    else settings[key] = not settings[key] end
+    config.save(settings)
+    msg(key .. ': ' .. (settings[key] and 'on' or 'off'))
+end
+
+windower.register_event('addon command', function(cmd, ...)
+    local args = {...}
+    cmd = cmd and cmd:lower() or 'help'
+    if cmd == 'reload' then
+        icon_cache, info_cache, icon_map = {}, {}, nil
+        update_job_from_player()
+        load_keys()
+        load_trusts()
+        load_bars(true) refresh()
+        if editor.open then build_list() draw_editor() end
+        msg('Reloaded ' .. (active_file and short(active_file) or 'bars') .. ' and keys.lua')
+    elseif cmd == 'edit' then
+        open_editor(not editor.open)
+    elseif cmd == 'options' or cmd == 'settings' or cmd == 'config' then
+        options_toggle()
+    elseif cmd == 'focus' then
+        toggle_focus()
+    elseif cmd == 'bags' then
+        -- what the game has told Windower about each bag
+        local all = windower.ffxi.get_items() or {}
+        local out = {}
+        for _, bag in ipairs(C.BAGS) do
+            local b = all[bag.key]
+            if type(b) ~= 'table' then
+                out[#out + 1] = bag.name .. ': none'
+            else
+                local n = 0
+                for _, it in pairs(b) do if type(it) == 'table' and (it.id or 0) > 0 then n = n + 1 end end
+                out[#out + 1] = bag.name .. ': ' .. n .. (b.max and ('/' .. b.max) or '') ..
+                    (b.enabled == false and ' (off)' or '')
+            end
+        end
+        for i = 1, #out, 4 do msg(table.concat(out, '   ', i, math.min(i + 3, #out))) end
+    elseif cmd == 'items' or cmd == 'item' then
+        G.inv.filter = #args > 0 and table.concat(args, ' ') or nil
+        if not G.inv.open then G.inv_open(true) else G.inv_build() G.inv.scroll = 0 G.inv_draw() end
+    elseif cmd == 'mark' then
+        local a = args[1] and args[1]:lower()
+        local t = windower.ffxi.get_mob_by_target('t')
+        if a == 'clearall' then
+            G.marks = {} msg('All marks cleared.')
+        elseif a == 'next' then
+            -- target the living marked mob with the lowest number
+            local best, bn = nil, 99
+            for id, n in pairs(G.marks) do
+                local m = windower.ffxi.get_mob_by_id(id)
+                if m and m.valid_target and (m.hpp or 0) > 0 and n < bn then best, bn = m, n end
+            end
+            if best then set_target(best) else msg('No marked enemies.') end
+        elseif not t or t.spawn_type ~= 16 then
+            msg('Target an enemy first.')
+        elseif a == 'clear' then
+            G.marks[t.id] = nil
+        elseif tonumber(a) and tonumber(a) >= 1 and tonumber(a) <= 9 then
+            for id, n in pairs(G.marks) do if n == tonumber(a) then G.marks[id] = nil end end
+            G.marks[t.id] = tonumber(a)
+        else
+            msg('//hy mark 1-9 | clear | clearall | next')
+        end
+        update_target() update_enemies()
+    elseif cmd == 'macrowait' and tonumber(args[1]) then
+        settings.macro_wait = math.max(0.5, math.min(10, tonumber(args[1])))
+        config.save(settings)
+        msg('Macro wait: ' .. settings.macro_wait .. 's')
+    elseif cmd == 'move' then
+        G.set_move(not G.moving)
+    elseif cmd == 'hideui' then
+        hide_user = not hide_user
+        apply_visible()
+    elseif cmd == 'ofind' then
+        opt.filter = #args > 0 and table.concat(args, ' ') or nil
+        opt.scroll = 0
+        if not opt.open then options_open(true) else draw_options() end
+    elseif cmd == 'find' then
+        editor.filter = #args > 0 and table.concat(args, ' ') or nil
+        editor.scroll = 0
+        if not editor.open then open_editor(true) else draw_editor() end
+    elseif cmd == 'set' and tonumber(args[1]) and tonumber(args[2]) and args[3] then
+        local b, s = tonumber(args[1]), tonumber(args[2])
+        if b < 1 or b > C.MAX_BARS or s < 1 or s > C.SLOTS then msg('Bar is 1-' .. C.MAX_BARS .. ', slot is 1-10.') return end
+        update_job_from_player()
+        build_list()
+        local name = table.concat(args, ' ', 3)
+        local e = find_action(name)
+        if e then assign(b, s, e) msg('Bar ' .. b .. ' slot ' .. s .. ': ' .. e.name)
+        else msg('No action named "' .. name .. '" for this job.') end
+    elseif cmd == 'label' and tonumber(args[1]) and tonumber(args[2]) and args[3] then
+        local b, s = tonumber(args[1]), tonumber(args[2])
+        local slot = bars[b] and bars[b][s]
+        if slot and slot.cmd then
+            slot.label = table.concat(args, ' ', 3):sub(1, 8)
+            save_bars() refresh()
+        else msg('That slot is empty.') end
+    elseif cmd == 'clear' and tonumber(args[1]) and tonumber(args[2]) then
+        assign(tonumber(args[1]), tonumber(args[2]), nil)
+    elseif cmd == 'page' then
+        local a = args[1] and args[1]:lower()
+        if a == 'up' or a == 'down' then
+            page(tonumber(args[2]) or 1, a == 'up' and 1 or -1)
+        elseif tonumber(args[1]) and tonumber(args[2]) then
+            local r, b = tonumber(args[1]), tonumber(args[2])
+            if r < 1 or r > C.MAX_ROWS or b < 1 or b > C.MAX_BARS then msg('Row is 1-' .. C.MAX_ROWS .. ', bar is 1-' .. C.MAX_BARS .. '.') return end
+            settings['row' .. r] = b
+            config.save(settings) refresh()
+        else
+            local t = {}
+            for r = 1, C.MAX_ROWS do t[#t + 1] = 'row ' .. r .. ' = bar ' .. row_base(r) end
+            msg(table.concat(t, ', '))
+        end
+        if editor.open then draw_editor() end
+    elseif cmd == 'new' then
+        new_job_file(args[1] and args[1]:lower() == 'char')
+        refresh()
+    elseif cmd == 'which' then
+        msg((job_tag() or 'no job') .. ' -> ' .. (active_file and short(active_file) or 'none'))
+    elseif cmd == 'pos' and tonumber(args[1]) and tonumber(args[2]) then
+        local r = tonumber(args[3]) or 1
+        if r < 1 or r > C.MAX_ROWS then r = 1 end
+        local p = bar_pos(r)
+        p.x, p.y = tonumber(args[1]), tonumber(args[2])
+        config.save(settings) refresh()
+    elseif cmd == 'show' and tonumber(args[1]) then
+        settings.shown = math.max(1, math.min(C.MAX_ROWS, tonumber(args[1])))
+        config.save(settings) refresh() apply_visible()
+        msg('Showing ' .. settings.shown .. ' row(s).')
+    elseif cmd == 'icons' or cmd == 'names' or cmd == 'gameicons' then
+        toggle(cmd == 'gameicons' and 'game_icons' or cmd, args[1])
+        icon_cache = {}
+        refresh() apply_visible()
+    elseif cmd == 'targetwidth' and tonumber(args[1]) then
+        settings.tgt_w = math.max(150, math.min(800, tonumber(args[1])))
+        config.save(settings)
+    elseif cmd == 'target' then
+        toggle('target', args[1])
+        if not settings.target then target_show(false) end
+    elseif cmd == 'cooldowns' or cmd == 'dim' or cmd == 'reminders' or cmd == 'castbar' then
+        toggle(cmd, args[1])
+        refresh() apply_visible()
+    elseif cmd == 'tab' and args[1] then
+        local m = args[1]:lower()
+        if m == 'front' or m == 'nearest' then
+            settings.tab_mode = m config.save(settings)
+            msg('Tab picks ' .. (m == 'front' and 'the nearest enemies in front of you.' or 'the nearest enemies anywhere.'))
+        end
+    elseif cmd == 'frontangle' and tonumber(args[1]) then
+        settings.front_angle = math.max(10, math.min(180, tonumber(args[1]))) config.save(settings)
+        msg('Tab view cone: ' .. settings.front_angle .. ' degrees each side.')
+    elseif cmd == 'casttest' then
+        cast.testing = not cast.testing
+        if cast.testing then
+            cast_start('Cast bar (drag this text to move it)', 30)
+            msg('Cast bar shown for 30s. Drag its text to move it. //hy casttest again to hide.')
+        else
+            cast_end(true)
+        end
+    elseif cmd == 'castwidth' and tonumber(args[1]) then
+        settings.cast_w = math.max(100, math.min(800, tonumber(args[1])))
+        config.save(settings) cast_place()
+    elseif cmd == 'namesize' and tonumber(args[1]) then
+        settings.name_size = math.max(7, math.min(16, tonumber(args[1])))
+        config.save(settings) refresh()
+    elseif cmd == 'iconlist' then
+        local seen, lines = {}, {
+            'Icon file names for ' .. (job_tag() or '?') .. ' (' .. (active_file and short(active_file) or '') .. ')',
+            'Put PNGs in icons/custom/ with these names. A file with the short name covers every tier.',
+            '',
+        }
+        for b = 1, C.MAX_BARS do
+            for i = 1, C.SLOTS do
+                local sl = bars[b] and bars[b][i]
+                local n = sl and sl.cmd and sl.cmd:match('"(.-)"')
+                if n and not seen[n] then
+                    seen[n] = true
+                    local have = custom_icon(n)
+                    local bn = base_name(n)
+                    lines[#lines + 1] = string.format('%-22s %s', n .. '.png',
+                        (bn ~= n and ('or ' .. bn .. '.png') or '') .. (have and '   (have it)' or ''))
+                end
+            end
+        end
+        local dir = C.ICON_DIR .. 'custom/'
+        if not windower.dir_exists(dir) then windower.create_dir(dir) end
+        local f = io.open(dir .. 'needed.txt', 'w')
+        if f then f:write(table.concat(lines, '\n') .. '\n') f:close() end
+        msg('Wrote icons/custom/needed.txt (' .. (#lines - 3) .. ' actions).')
+    elseif cmd == 'iconsize' and tonumber(args[1]) then
+        settings.icon_size = math.max(20, math.min(80, tonumber(args[1])))
+        config.save(settings) refresh()
+    elseif cmd == 'icon' and tonumber(args[1]) and tonumber(args[2]) then
+        local b, sl = tonumber(args[1]), tonumber(args[2])
+        local slot = bars[b] and bars[b][sl]
+        if slot and slot.cmd then
+            slot.icon = args[3] and table.concat(args, ' ', 3) or nil
+            icon_cache = {}
+            save_bars() refresh()
+        else msg('That slot is empty.') end
+    elseif cmd == 'lock' or cmd == 'unlock' then
+        settings.locked = (cmd == 'lock')
+        config.save(settings) apply_visible()
+        msg(settings.locked and 'Bars locked.' or 'Bars unlocked. Drag the grips (bar number) to move them.')
+    elseif cmd == 'editpos' and tonumber(args[1]) and tonumber(args[2]) then
+        settings.editor.x, settings.editor.y = tonumber(args[1]), tonumber(args[2])
+        config.save(settings) draw_editor()
+    elseif cmd == 'range' and tonumber(args[1]) then
+        settings.range = tonumber(args[1]) config.save(settings)
+        msg('Tab range: ' .. settings.range)
+    elseif cmd == 'use' and tonumber(args[1]) and tonumber(args[2]) then
+        use_slot(tonumber(args[1]), tonumber(args[2]))
+    elseif cmd == 'untarget' or cmd == 'cleartarget' then
+        clear_target()
+    elseif cmd == 'esc' then
+        toggle('esc_clear', args[1])
+    elseif cmd == 'tabunlock' then
+        toggle('tab_unlock', args[1])
+    elseif cmd == 'next' then cycle_target(1)
+    elseif cmd == 'prev' then cycle_target(-1)
+    else
+        for _, l in ipairs(C.HELP) do msg(l) end
+    end
+end)
+
+---------------------------------------------------------------- game events
+-- your own casts drive the cast bar
+windower.register_event('action', function(act)
+    track_action(act)
+    G.track(act)
+    local me = windower.ffxi.get_player()
+    if not me or act.actor_id ~= me.id then return end
+    if act.category == 8 then
+        if act.param == 24931 then          -- casting started
+            local t = act.targets and act.targets[1]
+            local a = t and t.actions and t.actions[1]
+            local sp = a and res.spells[a.param]
+            if sp then cast_start(sp.en, sp.cast_time) end
+        elseif act.param == 28787 then      -- interrupted
+            cast_end(false)
+        end
+    elseif act.category == 4 then           -- spell finished
+        cast_end(true)
+    end
+end)
+
+-- hide while zoning (0x00B = leaving the zone) and during cutscenes (status 4)
+windower.register_event('incoming chunk', function(id)
+    if id == 0x00B and not hide_zone then
+        hide_zone = true
+        cast.active = false
+        debuffs, mbuffs, mob_cast = {}, {}, {}
+        mob_target, aggro, resonance = {}, {}, {}
+        focus_id = nil
+        G.roll = nil
+        G.marks = {}
+        qstate.casting, qstate.cmd = false, nil
+        apply_visible()
+    end
+end)
+
+windower.register_event('zone change', function()
+    hide_zone = true
+    apply_visible()
+    coroutine.schedule(function()
+        hide_zone = false
+        apply_visible()
+        refresh()
+    end, 3)
+end)
+
+windower.register_event('status change', function(new, old)
+    local cut = (new == 4)
+    if cut ~= hide_cut then
+        hide_cut = cut
+        apply_visible()
+    end
+end)
+
+windower.register_event('job change', function(main_id, main_lv, sub_id, sub_lv)
+    local m = res.jobs[main_id]
+    local s = sub_id and sub_id > 0 and res.jobs[sub_id] or nil
+    job.main = m and m.ens or job.main
+    job.sub  = s and s.ens or nil
+    load_bars()
+    refresh()
+    if editor.open then
+        -- levels update a moment after the job change
+        editor.selected = nil
+        coroutine.schedule(function() build_list() draw_editor() end, 2)
+    end
+end)
+
+---------------------------------------------------------------- out-of-combat fade
+G.fade = {a = 1, applied = nil}
+
+-- set how see-through one row is (f = 0..1)
+local function fade_row(r, f)
+    local row = rows[r]
+    if not row then return end
+    local a = math.floor(255 * f)
+    for i = 1, C.SLOTS do
+        row.icons[i]:alpha(a) row.frames[i]:alpha(a) row.glows[i]:alpha(a)
+        local nm = row.names[i]
+        nm:alpha(a) nm:stroke_alpha(a) nm:bg_alpha(math.floor(170 * f))
+        local box = row.slots[i]
+        box:alpha(a) box:stroke_alpha(math.floor(200 * f))
+        if not settings.icons then box:bg_alpha(math.floor(180 * f)) end
+        row.cds[i]:alpha(a) row.cds[i]:stroke_alpha(a)
+        row.counts[i]:alpha(a) row.counts[i]:stroke_alpha(a)
+    end
+    row.grip:alpha(a) row.grip:bg_alpha(math.floor(180 * f))
+end
+C.after_draw = function(r) if G.fade.a < 0.999 then fade_row(r, G.fade.a) end end
+
+local function mouse_on_bars()
+    if not C.mx then return false end
+    local sz = settings.icons and (settings.icon_size + 16) or 40
+    for r = 1, shown_count() do
+        local x1, y1 = slot_x(r, 1)
+        local x2 = slot_x(r, C.SLOTS)
+        if C.mx >= x1 - 30 and C.mx <= x2 + sz and C.my >= y1 - 6 and C.my <= y1 + sz then return true end
+    end
+    return false
+end
+
+function G.fade_step(dt)
+    if not visible then return end
+    local p = windower.ffxi.get_player()
+    local active = not settings.combat_fade
+        or (p and p.status == 1)                 -- weapon drawn
+        or cast.active or qstate.casting          -- casting
+        or editor.open or opt.open or G.moving
+        or (C.fade_wake and wall.t < C.fade_wake)
+        or mouse_on_bars()
+    local goal = active and 1 or math.max(0.05, math.min(1, (tonumber(settings.fade_alpha) or 30) / 100))
+    local a = G.fade.a
+    if a < goal then a = math.min(goal, a + dt * 6)       -- fade in fast
+    elseif a > goal then a = math.max(goal, a - dt * 1.5) end -- fade out slowly
+    G.fade.a = a
+    if G.fade.applied == nil or math.abs(G.fade.applied - a) > 0.01 or (a == goal and G.fade.applied ~= a) then
+        G.fade.applied = a
+        for r = 1, shown_count() do fade_row(r, a) end
+    end
+end
+
+---------------------------------------------------------------- main loop
+local loop_n = 0
+local function loop()
+    loop_n = loop_n + 1
+    -- after Alt+Tab the key-up never arrives; clear modifiers when the game loses focus
+    if windower.has_focus and not windower.has_focus() and (shift or ctrl or alt) then
+        shift, ctrl, alt = false, false, false
+        refresh()
+    end
+    cast_step(0.05)
+    G.fly_step(0.05)
+    G.fade_step(0.05)
+    cycle.clock = cycle.clock + 0.05
+    wall.t = wall.t + 0.05
+    if loop_n % 2 == 0 then
+        local p = windower.ffxi.get_player()
+        local cut = p and p.status == 4 or false
+        if cut ~= hide_cut then hide_cut = cut apply_visible() end
+        update_states()
+        target_step(0.1)
+        update_target()
+        update_focus()
+        if loop_n % 6 == 0 then update_enemies() end
+        if loop_n % 10 == 0 then G.update_gauge() G.update_cd() end
+        if G.inv.open and loop_n % 60 == 0 then G.inv_build() G.inv_draw() end
+    end
+    coroutine.schedule(loop, 0.05)
+end
+
+windower.register_event('load', function()
+    if not settings.moved_v14 then
+        settings.bar1.x, settings.bar1.y = settings.pos.x, settings.pos.y
+        settings.bar2.x, settings.bar2.y = settings.pos.x, settings.pos.y - 48
+        settings.bar3.x, settings.bar3.y = settings.pos.x, settings.pos.y - 96
+        settings.moved_v14 = true
+        config.save(settings)
+    end
+    create_boxes()
+    tip = new_box('', 6)
+    tip:bg_color(16, 28, 72)
+    tip:bg_alpha(225)
+    tip:stroke_width(1)
+    tip:stroke_alpha(200)
+    ghost = new_box('', 3)
+    ghost:color(255, 220, 90)
+    create_editor()
+    editor_show(false)
+    create_options()
+    options_show(false)
+    G.inv_create()
+    G.inv_show(false)
+    create_castbar()
+    create_target()
+    create_enemies()
+    create_focus()
+    G.create()
+    load_trusts()
+    load_keys()
+    update_job_from_player()
+    load_bars()
+    refresh()
+    apply_visible()
+    if settings.hide_my_name then apply_nameless(false) end
+    loop()
+end)
+
+windower.register_event('login', function()
+    -- player data takes a moment to arrive after login
+    coroutine.schedule(function()
+        update_job_from_player()
+        load_bars()
+        refresh()
+        apply_visible()
+    end, 3)
+end)
+
+windower.register_event('logout', function()
+    show(false)
+    job.main, job.sub, job.name = nil, nil, nil
+end)
