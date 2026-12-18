@@ -1,0 +1,93 @@
+FFXI action -> FFXIV icon used (copied into this folder by name)
+A file with a short name covers every tier: Dia.png covers Dia II.
+
+Cure.png                 <- CNJ/Cure.png
+Cure II.png              <- CNJ/Cure II.png
+Cure III.png             <- WHM/Cure III.png
+Cure IV.png              <- WHM/Tetragrammaton.png
+Curaga.png               <- CNJ/Medica.png
+Curaga II.png            <- CNJ/Medica II.png
+Regen.png                <- WHM/Regen.png
+Raise.png                <- CNJ/Raise.png
+Reraise.png              <- RDM/Verraise.png
+Erase.png                <- Role/Esuna.png
+Cursna.png               <- SCH/Lustrate.png
+Afflatus Solace.png      <- Role/Afflatus Solace.png
+Divine Seal.png          <- WHM/Presence of Mind.png
+Curing Waltz.png         <- Role/Curing Waltz.png
+Divine Waltz.png         <- Role/Improvisation.png
+Haste.png                <- RDM/Acceleration.png
+Refresh.png              <- Role/Lucid Dreaming.png
+Protect.png              <- PLD/Bulwark.png
+Shell.png                <- THM/Manaward.png
+Phalanx.png              <- PLD/Sheltron.png
+Stoneskin.png            <- WHM/Divine Benison.png
+Blink.png                <- ROG/Shade Shift.png
+Aquaveil.png             <- Role/Aquaveil.png
+Composure.png            <- RDM/Embolden.png
+Saboteur.png             <- RDM/Manafication.png
+Convert.png              <- THM/Transpose.png
+Holy Circle.png          <- Role/Holy Circle.png
+Elemental Seal.png       <- BLM/Triplecast.png
+Blaze Spikes.png         <- Role/Blaze.png
+Ice Spikes.png           <- Role/Ice Spikes.png
+Warp.png                 <- THM/Aetherial Manipulation.png
+Escape.png               <- BLM/Between the Lines.png
+Dia.png                  <- Role/Dia.png
+Bio.png                  <- Role/Bio II.png
+Slow.png                 <- Role/Leg Graze.png
+Paralyze.png             <- Role/Addle.png
+Silence.png              <- Role/Interject.png
+Gravity.png              <- AST/Gravity.png
+Bind.png                 <- Role/Foot Graze.png
+Sleep.png                <- Role/Sleep.png
+Sleepga.png              <- Role/Sleep.png
+Repose.png               <- Role/Repose.png
+Dispel.png               <- MCH/Dismantle.png
+Stun.png                 <- Role/Low Blow.png
+Poison.png               <- ARC/Venomous Bite.png
+Drain.png                <- DRK/Abyssal Drain.png
+Aspir.png                <- SCH/Energy Drain.png
+Fire.png                 <- THM/Fire.png
+Fire II.png              <- THM/Fire II.png
+Fire III.png             <- THM/Fire III.png
+Fire IV.png              <- BLM/Fire IV.png
+Blizzard.png             <- THM/Blizzard.png
+Blizzard II.png          <- Role/Blizzard II.png
+Blizzard III.png         <- BLM/Blizzard III.png
+Thunder.png              <- THM/Thunder.png
+Thunder II.png           <- THM/Thunder II.png
+Thunder III.png          <- BLM/Thunder III.png
+Thunder IV.png           <- BLM/Thunder IV.png
+Stone.png                <- CNJ/Stone.png
+Stone II.png             <- CNJ/Stone II.png
+Aero.png                 <- CNJ/Aero.png
+Aero II.png              <- CNJ/Aero II.png
+Water.png                <- BLU/Water Cannon.png
+Firaga.png               <- BLM/Flare.png
+Blizzaga.png             <- BLM/Freeze.png
+Holy.png                 <- WHM/Holy.png
+Banish.png               <- Role/Glare.png
+Banish II.png            <- Role/Glare III.png
+Provoke.png              <- Role/Provoke.png
+Berserk.png              <- MRD/Berserk.png
+Warcry.png               <- DRG/Battle Litany.png
+Aggressor.png            <- WAR/Inner Release.png
+Defender.png             <- Role/Rampart.png
+Sneak Attack.png         <- NIN/Assassinate.png
+Trick Attack.png         <- ROG/Trick Attack.png
+Mug.png                  <- ROG/Mug.png
+Hide.png                 <- ROG/Hide.png
+Flee.png                 <- NIN/Shukuchi.png
+Shield Bash.png          <- GLA/Shield Bash.png
+Box Step.png             <- Role/Standard Step.png
+Animated Flourish.png    <- Role/Flourish.png
+Desperate Flourish.png   <- Role/Fan Dance.png
+Drain Samba.png          <- Role/Saber Dance.png
+Aspir Samba.png          <- Role/Devilment.png
+Spectral Jig.png         <- Role/En Avant.png
+Carbuncle.png            <- Role/Summon Carbuncle.png
+Ifrit.png                <- Role/Summon Ifrit.png
+Garuda.png               <- Role/Summon Garuda.png
+Titan.png                <- Role/Summon Titan.png
+Shock Strike.png         <- Role/Shock Strike.png

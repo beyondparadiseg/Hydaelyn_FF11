@@ -1,0 +1,56 @@
+# Action names to look up with: get_ffxiv_icons.bat -Removed
+# One name per line. Lines starting with # are skipped.
+# These are FFXIV actions that were removed from the game. Add more from the
+# fandom "Removed actions" page, spelled exactly as FFXIV wrote them.
+#
+# Same name as an FFXI spell or ability:
+Stoneskin
+Stoneskin II
+Protect
+Refresh
+Convert
+Divine Seal
+Flash
+Blizzard III
+Aero III
+Raise
+#
+# Other old actions with useful icons:
+Cleric Stance
+Shroud of Saints
+Fluid Aura
+Virus
+Eye for an Eye
+Quelling Strikes
+Blood for Blood
+Internal Release
+Keen Flurry
+Invigorate
+Goad
+Foresight
+Mercy Stroke
+Hawk's Eye
+Flaming Arrow
+Blunt Arrow
+Misery's End
+Shadowflare
+Miasma
+Miasma II
+Rouse
+Spur
+Tri-bind
+Sustain
+Fists of Fire
+Fists of Earth
+Fists of Wind
+Featherfoot
+Haymaker
+Awareness
+Shield Swipe
+Tempered Will
+Shield Oath
+Sword Oath
+Mana Shift
+Apocatastasis
+Swiftcast
+Lucid Dreaming
