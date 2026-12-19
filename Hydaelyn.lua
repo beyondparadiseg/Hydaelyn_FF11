@@ -1,6 +1,6 @@
 _addon.name = 'Hydaelyn'
 _addon.author = 'Rain'
-_addon.version = '3.0.1'
+_addon.version = '3.2.1'
 _addon.commands = {'hydaelyn', 'hy', 'tb'}
 
 -- FFXIV-style hotbars, Tab targeting and cast bar for Windower 4.
@@ -60,6 +60,8 @@ local defaults = {
     editor  = {x = 60, y = 150},
     options = {x = 480, y = 150},
     items   = {x = 520, y = 150},  -- item search window
+    charwin = {x = 560, y = 150},  -- character window
+    xivparty_icons = true,  -- use icons/jobIcons and icons/buffIcons when they're there
     queue   = true,   -- press during a cast: fires when the cast ends
     queue_delay = 2.5, -- seconds after the cast before the queued action goes
     ws_helper = true, -- WS glow at 1000 TP, cyan glow for skillchain partners
@@ -370,8 +372,29 @@ local function run_queue()
     end, 0)
 end
 
+-- Optional icon packs in Hydaelyn's own icons folder:
+--   icons/jobIcons/<job>.png (plus bg.png and frame.png) - job emblems
+--   icons/buffIcons/<buff id>.png - status icons
+C.XIVP_DIR = C.ICON_DIR
+C.xivp_cache = {}
+function C.xivp_icon(folder, name)
+    if not settings.xivparty_icons or name == nil then return nil end
+    local key = folder .. '/' .. tostring(name)
+    local hit = C.xivp_cache[key]
+    if hit == nil then
+        local path = C.XIVP_DIR .. key .. '.png'
+        hit = windower.file_exists(path) and path or false
+        C.xivp_cache[key] = hit
+    end
+    return hit or nil
+end
+
 -- returns a path if the FFXI icon is ready, else queues it and returns nil
 local function game_icon(kind, id)
+    if kind == 'buff' and id then
+        local xp = C.xivp_icon('buffIcons', id)
+        if xp then return xp end
+    end
     if not settings.game_icons or not id then return nil end
     local path = C.GAME_DIR .. kind .. '_' .. id .. '.bmp'
     if windower.file_exists(path) then return path end
@@ -562,6 +585,7 @@ local function parse_action(v)
     if low == 'focus target' or low == 'target focus' then return {kind = 'focustarget'} end
     if low == 'hide ui' or low == 'hideui' then return {kind = 'hideui'} end
     if low == 'items' or low == 'item search' then return {kind = 'items'} end
+    if low == 'character' or low == 'char' then return {kind = 'char'} end
     if s:sub(1, 1) == '/' then return {kind = 'cmd', cmd = s} end
     return nil
 end
@@ -2589,6 +2613,7 @@ for _, a in ipairs({
     {label = 'Target focus',    src = 'focus target'},
     {label = 'Hide all Hydaelyn', src = 'hide ui'},
     {label = 'Item search',     src = 'items'},
+    {label = 'Character',       src = 'character'},
     {label = 'Mark target 1',   src = '//hy mark 1'},
     {label = 'Mark target 2',   src = '//hy mark 2'},
     {label = 'Mark target 3',   src = '//hy mark 3'},
@@ -2690,6 +2715,9 @@ local OPT_ITEMS = {
         {label = 'Cooldown list',        value = onoff('cd_list'),   change = flip('cd_list')},
         {label = 'Damage numbers',       value = onoff('flytext'),   change = flip('flytext')},
         {label = 'Enemy cast bar',       value = onoff('mob_castbar'), change = flip('mob_castbar')},
+        {label = 'Job/status icon packs', value = onoff('xivparty_icons'),
+         change = function() settings.xivparty_icons = not settings.xivparty_icons C.xivp_cache = {}
+                             icon_cache = {} config.save(settings) refresh() update_target() G.char_draw() end},
         {label = 'Hide my name',
          value = function()
              if not nameless_installed() then return 'Need Nameless' end
@@ -3193,6 +3221,300 @@ function G.inv_mouse(type, x, y, delta)
     return v.panel:hover(x, y)
 end
 
+---------------------------------------------------------------- character window (like FFXIV's, press C)
+-- Gear grid with item icons, job and levels, stats and all job levels.
+-- FFXI doesn't let addons draw the 3D character model, so the middle shows your info instead.
+C.CHAR_LEFT  = {{'main', 'Main'}, {'range', 'Ranged'}, {'head', 'Head'}, {'body', 'Body'},
+                {'hands', 'Hands'}, {'waist', 'Waist'}, {'legs', 'Legs'}, {'feet', 'Feet'}}
+C.CHAR_RIGHT = {{'sub', 'Sub'}, {'ammo', 'Ammo'}, {'neck', 'Neck'}, {'left_ear', 'Ear 1'},
+                {'right_ear', 'Ear 2'}, {'left_ring', 'Ring 1'}, {'right_ring', 'Ring 2'}, {'back', 'Back'}}
+C.CHAR_TABS = {'Gear', 'Stats', 'Jobs'}
+C.JOB_ORDER = {'WAR', 'MNK', 'WHM', 'BLM', 'RDM', 'THF', 'PLD', 'DRK', 'BST', 'BRD', 'RNG',
+               'SAM', 'NIN', 'DRG', 'SMN', 'BLU', 'COR', 'PUP', 'DNC', 'SCH', 'GEO', 'RUN'}
+G.char = {open = false, tab = 'Gear', slots = {}, stats = nil, tabs = {}}
+
+-- character stats packet (0x061): base and gear-added stats, attack, defense, resistances
+function G.char_stats(data)
+    local ok, p = pcall(packets.parse, 'incoming', data)
+    if not ok or not p then return end
+    local function f(name) return p[name] end
+    local st = {base = {}, added = {}, res = {}}
+    for _, s in ipairs({'STR', 'DEX', 'VIT', 'AGI', 'INT', 'MND', 'CHR'}) do
+        st.base[s] = f('Base ' .. s)
+        st.added[s] = f('Added ' .. s)
+    end
+    st.attack, st.defense = f('Attack'), f('Defense')
+    for _, e in ipairs({'Fire', 'Ice', 'Wind', 'Earth', 'Lightning', 'Water', 'Light', 'Dark'}) do
+        st.res[e] = f(e .. ' Resistance')
+    end
+    st.master = f('Master Level')
+    G.char.stats = st
+end
+
+-- what you're wearing: {slot key = {id, name, bag}}
+function G.char_gear()
+    local eq = windower.ffxi.get_items('equipment') or {}
+    local out = {}
+    for _, list in ipairs({C.CHAR_LEFT, C.CHAR_RIGHT}) do
+        for _, s in ipairs(list) do
+            local idx, bag = eq[s[1]], eq[s[1] .. '_bag']
+            if idx and idx > 0 and bag then
+                local it = windower.ffxi.get_items(bag, idx)
+                if it and it.id and it.id > 0 then
+                    local r = res.items[it.id]
+                    local b = res.bags[bag]
+                    out[s[1]] = {id = it.id, name = r and r.en or ('Item ' .. it.id),
+                                 long = r and r.enl or nil, bag = b and b.en or ''}
+                end
+            end
+        end
+    end
+    return out
+end
+
+function G.char_create()
+    local v = G.char
+    v.panel = images.new({pos = {x = 0, y = 0}, size = {width = 400, height = 520},
+                          texture = {path = C.ICON_DIR .. 'panel.png', fit = false}, draggable = false})
+    v.title = ffxi_title('Character')
+    v.close = ffxi_button(new_box(' X ', 4))
+    v.close:bold(true)
+    for i, t in ipairs(C.CHAR_TABS) do v.tabs[i] = ffxi_button(new_box(t, 4)) end
+    for _, list in ipairs({C.CHAR_LEFT, C.CHAR_RIGHT}) do
+        for _, s in ipairs(list) do
+            local sl = {}
+            sl.bg = images.new({pos = {x = 0, y = 0}, size = {width = 40, height = 40},
+                                texture = {path = C.ICON_DIR .. 'white.png', fit = false}, draggable = false})
+            sl.bg:color(14, 22, 52) sl.bg:alpha(230)
+            sl.frame = images.new({pos = {x = 0, y = 0}, size = {width = 42, height = 42},
+                                   texture = {path = C.ICON_DIR .. 'frame_buff.png', fit = false}, draggable = false})
+            sl.frame:alpha(110)
+            sl.icon = images.new({pos = {x = 0, y = 0}, size = {width = 34, height = 34},
+                                  texture = {path = C.ICON_DIR .. 'empty.png', fit = false}, draggable = false})
+            sl.label = new_box(s[2], 0)
+            sl.label:bg_alpha(0) sl.label:size(7) sl.label:color(120, 130, 165)
+            v.slots[s[1]] = sl
+        end
+    end
+    local function emblem(size)
+        local e = {}
+        e.bg = images.new({pos = {x = 0, y = 0}, size = {width = size, height = size},
+                           texture = {path = C.ICON_DIR .. 'empty.png', fit = false}, draggable = false})
+        e.icon = images.new({pos = {x = 0, y = 0}, size = {width = size, height = size},
+                             texture = {path = C.ICON_DIR .. 'empty.png', fit = false}, draggable = false})
+        e.frame = images.new({pos = {x = 0, y = 0}, size = {width = size, height = size},
+                              texture = {path = C.ICON_DIR .. 'empty.png', fit = false}, draggable = false})
+        e.size = size
+        return e
+    end
+    v.emain = emblem(52)
+    v.esub = emblem(30)
+    v.center = ffxi_text(new_box('', 2))
+    v.center:bg_alpha(0)
+    v.body = ffxi_text(new_box('', 4))
+    v.body:bg_alpha(0)
+end
+
+function G.char_show(on)
+    local v = G.char
+    local all = {v.panel, v.title, v.close, v.center, v.body}
+    for _, b in ipairs(v.tabs) do all[#all + 1] = b end
+    for _, b in ipairs(all) do if on then b:show() else b:hide() end end
+    for _, sl in pairs(v.slots) do
+        if not on then sl.bg:hide() sl.frame:hide() sl.icon:hide() sl.label:hide() end
+    end
+    if not on then G.char_emblem(v.emain) G.char_emblem(v.esub) end
+end
+
+-- job emblem from XivParty's icons; hidden when XivParty isn't installed
+function G.char_emblem(e, job, x, y)
+    local icon = job and C.xivp_icon('jobIcons', job:lower())
+    if not icon then e.bg:hide() e.icon:hide() e.frame:hide() return false end
+    local bg, fr = C.xivp_icon('jobIcons', 'bg'), C.xivp_icon('jobIcons', 'frame')
+    for _, part in ipairs({{e.bg, bg}, {e.icon, icon}, {e.frame, fr}}) do
+        if part[2] then
+            part[1]:path(part[2]) part[1]:size(e.size, e.size) part[1]:pos(x, y) part[1]:show()
+        else
+            part[1]:hide()
+        end
+    end
+    return true
+end
+
+function G.job_name(abbr)
+    local ok, j = pcall(function() return abbr and res.jobs:with('ens', abbr) end)
+    if not ok then j = nil end
+    return j and j.en or (abbr or '?')
+end
+
+function G.char_draw()
+    local v = G.char
+    if not v.open then return end
+    local p = windower.ffxi.get_player()
+    if not p then return end
+    local x, y = settings.charwin.x, settings.charwin.y
+    v.panel:pos(x - 10, y - 10)
+    v.title:text(p.name or 'Character')
+    v.title:pos(x - 4, y - 6)
+    v.close:pos(x + 352, y - 5)
+    local cx = x
+    for i, t in ipairs(C.CHAR_TABS) do
+        v.tabs[i]:pos(cx, y + 30)
+        ffxi_tab(v.tabs[i], t == v.tab)
+        cx = cx + #t * 7 + 24
+    end
+
+    local gear_tab = v.tab == 'Gear'
+    -- gear grid: two columns of 8, info in the middle
+    local gear = gear_tab and G.char_gear() or {}
+    v.gear = gear
+    for col, list in ipairs({C.CHAR_LEFT, C.CHAR_RIGHT}) do
+        for i, s in ipairs(list) do
+            local sl = v.slots[s[1]]
+            local sx = (col == 1) and x or (x + 336)
+            local sy = y + 64 + (i - 1) * 46
+            if gear_tab then
+                sl.bg:pos(sx, sy) sl.bg:show()
+                sl.frame:pos(sx - 1, sy - 1) sl.frame:show()
+                local g = gear[s[1]]
+                local path = g and game_icon('item', g.id)
+                if g then
+                    sl.icon:path(path or (C.ICON_DIR .. 'gear.png'))
+                    sl.icon:pos(sx + 3, sy + 3) sl.icon:show()
+                    sl.label:hide()
+                else
+                    sl.icon:hide()
+                    sl.label:pos(sx + 3, sy + 14) sl.label:show()
+                end
+            else
+                sl.bg:hide() sl.frame:hide() sl.icon:hide() sl.label:hide()
+            end
+        end
+    end
+
+    local vit = p.vitals or {}
+    local head = string.format('%s %d', G.job_name(p.main_job), p.main_job_level or 0)
+    if p.sub_job then head = head .. string.format(' / %s %d', G.job_name(p.sub_job), p.sub_job_level or 0) end
+    local st = v.stats
+
+    if gear_tab then
+        local L = {}
+        L[#L + 1] = (p.main_job or '?') .. ' ' .. (p.main_job_level or 0)
+        if p.sub_job then L[#L + 1] = (p.sub_job or '') .. ' ' .. (p.sub_job_level or 0) end
+        L[#L + 1] = ''
+        if p.item_level and p.item_level > 0 then L[#L + 1] = 'Item Lv ' .. p.item_level end
+        if st and st.master and st.master > 0 then L[#L + 1] = 'Master Lv ' .. st.master end
+        L[#L + 1] = ''
+        L[#L + 1] = string.format('HP %d/%d', vit.hp or 0, vit.max_hp or 0)
+        L[#L + 1] = string.format('MP %d/%d', vit.mp or 0, vit.max_mp or 0)
+        L[#L + 1] = string.format('TP %d', vit.tp or 0)
+        if st and st.attack then
+            L[#L + 1] = ''
+            L[#L + 1] = 'Attack  ' .. st.attack
+            L[#L + 1] = 'Defense ' .. (st.defense or 0)
+        end
+        local n = 0
+        for _ in pairs(gear) do n = n + 1 end
+        L[#L + 1] = ''
+        L[#L + 1] = n .. '/16 slots'
+        local has = G.char_emblem(v.emain, p.main_job, x + 150, y + 64)
+        G.char_emblem(v.esub, p.sub_job, x + 206, y + 86)
+        v.center:text(table.concat(L, '\n'))
+        v.center:size(12)
+        v.center:pos(x + 92, has and (y + 126) or (y + 70))
+        v.center:show()
+        v.body:text(head)
+        v.body:pos(x, y + 436)
+        v.body:show()
+    else
+        v.center:hide()
+        G.char_emblem(v.emain, p.main_job, x + 286, y + 60)
+        G.char_emblem(v.esub, p.sub_job, x + 342, y + 82)
+        local L = {head, ''}
+        if v.tab == 'Stats' then
+            L[#L + 1] = string.format('HP %d/%d   MP %d/%d   TP %d', vit.hp or 0, vit.max_hp or 0,
+                                      vit.mp or 0, vit.max_mp or 0, vit.tp or 0)
+            if st then
+                L[#L + 1] = ''
+                for _, s in ipairs({'STR', 'DEX', 'VIT', 'AGI', 'INT', 'MND', 'CHR'}) do
+                    local b, a = st.base[s] or 0, st.added[s] or 0
+                    L[#L + 1] = string.format('%-4s %4d  %s', s, b + a, a ~= 0 and string.format('(%d %+d)', b, a) or '')
+                end
+                L[#L + 1] = ''
+                L[#L + 1] = string.format('Attack %-6s Defense %s', tostring(st.attack or '?'), tostring(st.defense or '?'))
+                L[#L + 1] = ''
+                L[#L + 1] = 'Resistances'
+                local r = st.res
+                L[#L + 1] = string.format('Fire %-5s Ice %-5s Wind %-5s Earth %s',
+                    tostring(r.Fire or '?'), tostring(r.Ice or '?'), tostring(r.Wind or '?'), tostring(r.Earth or '?'))
+                L[#L + 1] = string.format('Thdr %-5s Water %-3s Light %-4s Dark %s',
+                    tostring(r.Lightning or '?'), tostring(r.Water or '?'), tostring(r.Light or '?'), tostring(r.Dark or '?'))
+            else
+                L[#L + 1] = ''
+                L[#L + 1] = 'Stats show after your next zone'
+                L[#L + 1] = 'or job change.'
+            end
+        else
+            -- every job's level, two columns
+            local jobs = p.jobs or {}
+            local col = {}
+            for _, j in ipairs(C.JOB_ORDER) do
+                local lv = jobs[j] or 0
+                local mark = (j == p.main_job) and '>' or (j == p.sub_job and '+' or ' ')
+                col[#col + 1] = string.format('%s%-12s %3s', mark, G.job_name(j):sub(1, 12), lv > 0 and tostring(lv) or '-')
+            end
+            for i = 1, 11 do L[#L + 1] = (col[i] or '') .. '   ' .. (col[i + 11] or '') end
+            L[#L + 1] = ''
+            L[#L + 1] = '> main job   + support job'
+        end
+        v.body:text(table.concat(L, '\n'))
+        v.body:pos(x, y + 64)
+        v.body:show()
+    end
+end
+
+function G.char_open(on)
+    local v = G.char
+    v.open = on
+    if on then
+        if not v.stats and windower.packets and windower.packets.last_incoming then
+            local last = windower.packets.last_incoming(0x061)
+            if last then G.char_stats(last) end
+        end
+        G.char_show(true)
+        G.char_draw()
+    else
+        G.char_show(false)
+    end
+end
+
+-- hover a gear slot: item name, bag and description
+function G.char_tip(x, y)
+    local v = G.char
+    if not v.open or v.tab ~= 'Gear' or not v.gear then return nil end
+    for key, sl in pairs(v.slots) do
+        if sl.bg:hover(x, y) then
+            local g = v.gear[key]
+            if not g then return nil end
+            local text = g.name .. (g.bag ~= '' and ('  (' .. g.bag .. ')') or '')
+            local d = res.item_descriptions and res.item_descriptions[g.id]
+            if d and d.en then text = text .. '\n' .. d.en end
+            return text
+        end
+    end
+end
+
+function G.char_mouse(type, x, y, delta)
+    local v = G.char
+    if not v.open then return false end
+    if type ~= 1 and type ~= 4 then return false end
+    if v.close:hover(x, y) then G.char_open(false) return true end
+    for i, t in ipairs(C.CHAR_TABS) do
+        if v.tabs[i]:hover(x, y) then v.tab = t G.char_draw() return true end
+    end
+    return v.panel:hover(x, y)
+end
+
 ---------------------------------------------------------------- show / hide
 local hide_zone, hide_cut = false, false   -- zoning, cutscene
 local ghost = nil                          -- label that follows the mouse while dragging
@@ -3226,6 +3548,7 @@ local function show(on)
         if editor.open then editor.open = false editor_show(false) end
         if opt.open then options_open(false) end
         if G.inv.open then G.inv_open(false) end
+        if G.char.open then G.char_open(false) end
     elseif cast.active then
         cast_show(true)
     end
@@ -3268,7 +3591,7 @@ local function update_tip(x, y)
             return
         end
     end
-    local stext = status_tip(x, y)
+    local stext = status_tip(x, y) or G.char_tip(x, y)
     if stext then
         tip:text(stext)
         tip:pos(x + 16, y - 36)
@@ -3328,6 +3651,9 @@ windower.register_event('mouse', function(type, x, y, delta, blocked)
             elseif drag.kind == 'editor' then
                 settings.editor.x, settings.editor.y = x - drag.dx, y - drag.dy
                 draw_editor()
+            elseif drag.kind == 'char' then
+                settings.charwin.x, settings.charwin.y = x - drag.dx, y - drag.dy
+                G.char_draw()
             elseif drag.kind == 'items' then
                 settings.items.x, settings.items.y = x - drag.dx, y - drag.dy
                 G.inv_draw()
@@ -3418,6 +3744,10 @@ windower.register_event('mouse', function(type, x, y, delta, blocked)
 
     -- drag the editor or options window by its title bar
     if type == 1 then
+        if G.char.open and G.char.title:hover(x, y) and not G.char.close:hover(x, y) then
+            drag = {kind = 'char', dx = x - settings.charwin.x, dy = y - settings.charwin.y}
+            return true
+        end
         if G.inv.open and G.inv.title:hover(x, y) and not G.inv.close:hover(x, y) then
             drag = {kind = 'items', dx = x - settings.items.x, dy = y - settings.items.y}
             return true
@@ -3433,6 +3763,10 @@ windower.register_event('mouse', function(type, x, y, delta, blocked)
     end
 
     -- item search, then the options window, get first go at clicks inside them
+    if G.char_mouse(type, x, y, delta) then
+        if type == 1 or type == 4 then swallow_up = true end
+        return true
+    end
     if G.inv_mouse(type, x, y, delta) then
         if type == 1 or type == 4 then swallow_up = true end
         return true
@@ -3604,6 +3938,8 @@ local function run_action(act)
         toggle_focus()
     elseif act.kind == 'focustarget' then
         target_focus()
+    elseif act.kind == 'char' then
+        G.char_open(not G.char.open)
     elseif act.kind == 'items' then
         G.inv_open(not G.inv.open)
     elseif act.kind == 'hideui' then
@@ -3748,6 +4084,7 @@ C.HELP = {
     '//hy tab front|nearest | //hy frontangle <deg> | //hy range <yalms> | //hy untarget | //hy esc on|off | //hy tabunlock on|off',
     '//hy move  - show every box so you can drag it (again to finish)',
     '//hy items [name]  - item search: every bag, wardrobe and Mog House storage',
+    '//hy char  - character window: gear, stats and job levels',
     '//hy mark 1-9 | clear | clearall | next  - kill-order marks on enemies',
     '//hy macrowait <sec>  - wait between actions in macros the editor builds',
     '//hy casttest  - show the cast bar so you can drag it | //hy castwidth <px>',
@@ -3782,6 +4119,8 @@ windower.register_event('addon command', function(cmd, ...)
         options_toggle()
     elseif cmd == 'focus' then
         toggle_focus()
+    elseif cmd == 'char' or cmd == 'character' then
+        G.char_open(not G.char.open)
     elseif cmd == 'bags' then
         -- what the game has told Windower about each bag
         local all = windower.ffxi.get_items() or {}
@@ -4008,7 +4347,11 @@ windower.register_event('action', function(act)
 end)
 
 -- hide while zoning (0x00B = leaving the zone) and during cutscenes (status 4)
-windower.register_event('incoming chunk', function(id)
+windower.register_event('incoming chunk', function(id, data)
+    if id == 0x061 then
+        G.char_stats(data)
+        if G.char.open then G.char_draw() end
+    end
     if id == 0x00B and not hide_zone then
         hide_zone = true
         cast.active = false
@@ -4132,6 +4475,7 @@ local function loop()
         if loop_n % 6 == 0 then update_enemies() end
         if loop_n % 10 == 0 then G.update_gauge() G.update_cd() end
         if G.inv.open and loop_n % 60 == 0 then G.inv_build() G.inv_draw() end
+        if G.char.open and loop_n % 20 == 0 then G.char_draw() end
     end
     coroutine.schedule(loop, 0.05)
 end
@@ -4158,6 +4502,8 @@ windower.register_event('load', function()
     options_show(false)
     G.inv_create()
     G.inv_show(false)
+    G.char_create()
+    G.char_show(false)
     create_castbar()
     create_target()
     create_enemies()

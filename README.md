@@ -1,4 +1,4 @@
-# Hydaelyn v3.0.1
+# Hydaelyn v3.2.1
 
 FFXIV-style hotbars, Tab targeting and combat UI for Windower 4. By Rain. (Formerly TabBar. `//tb` still works as a short command.)
 
@@ -23,6 +23,7 @@ Change any key in Options (O) > Keys, or in `data/keys.lua`.
 | U | Editor |
 | O | Options |
 | I | Item Search |
+| C | Character window (set it in Options > Keys > Character) |
 | F / Shift+F | Set focus target / target your focus |
 | Scroll Lock | Hide or show everything Hydaelyn draws |
 
@@ -64,6 +65,13 @@ Bars switch when you change jobs. First file found wins:
 - Drag an item onto a hotbar slot. Gear with charges (Warp Ring) becomes equip, wait, use.
 - Mog House bags fill after you enter your Mog House once per login. `//hy bags` shows what Hydaelyn sees.
 
+## Character window (C)
+- **Gear**: your 16 equipment slots with item icons, like FFXIV. Hover a slot for the item, the bag it's in and its description. The middle shows job, levels, item level, HP/MP/TP, attack and defense.
+- **Stats**: STR to CHR with the gear bonus, attack, defense and resistances. Stats fill in after your next zone or job change.
+- **Jobs**: every job's level. `>` marks your main job, `+` your support job.
+- FFXI doesn't let addons draw your 3D character, so there's no model preview.
+- `//hy char` also opens it. Drag the title to move it.
+
 ## Target bar
 - Name colored like FFXIV: yellow unclaimed, red yours or your party's, purple someone else's.
 - HP, distance (green melee, yellow spells, red too far), who claimed it, who it's attacking.
@@ -97,11 +105,12 @@ Order: your PNG in `icons/custom/` > FFXI's own icon > built-in icon.
 - `icons/custom/map.lua` matches other file names to actions.
 - `//hy iconlist` writes `icons/custom/needed.txt` with every name your bars use.
 - FFXI icons need equipviewer installed (it doesn't need to be loaded).
+- Job emblems and status icons: put job icons in `icons/jobIcons/` (`rdm.png`, `whm.png`..., plus `bg.png` and `frame.png`) and status icons in `icons/buffIcons/` named by buff id (`33.png` = Haste). XivParty's `assets/jobIcons` and `assets/buffIcons` folders work as-is. Options > Extras > Job/status icon packs turns them off. Don't upload these to GitHub.
 - `tools\get_ffxiv_icons.bat` downloads FFXIV icons from XIVAPI. Personal use only; don't share Hydaelyn with them in it.
 
 ## Commands
 - `//hy help` - list of commands
-- `//hy edit` / `//hy options` / `//hy items [name]`
+- `//hy edit` / `//hy options` / `//hy items [name]` / `//hy char`
 - `//hy find <text>` / `//hy ofind <text>` - search the editor / options
 - `//hy set <bar> <slot> <name>` / `//hy label <bar> <slot> <text>` / `//hy clear <bar> <slot>`
 - `//hy page <row> <bar>` / `//hy page up|down`
