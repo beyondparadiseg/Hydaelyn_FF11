@@ -1,6 +1,6 @@
 _addon.name = 'Hydaelyn'
 _addon.author = 'Rain'
-_addon.version = '3.2.1'
+_addon.version = '3.14.0'
 _addon.commands = {'hydaelyn', 'hy', 'tb'}
 
 -- FFXIV-style hotbars, Tab targeting and cast bar for Windower 4.
@@ -14,8 +14,40 @@ _addon.commands = {'hydaelyn', 'hy', 'tb'}
 
 require('tables')
 require('strings')
+require('pack')
 local texts   = require('texts')
 local images  = require('images')
+
+-- Windower draws things in the order they were made, so to bring a window to the
+-- front we remake it. These hooks note what each window makes.
+-- Text always draws above pictures in Windower, so text from a window behind
+-- (or the hotbar) would show through the window in front. We hide any text that
+-- sits under a window in front of it, and show it again when it's uncovered.
+local LAYER = {capture = nil,
+               all = setmetatable({}, {__mode = 'k'}),    -- every text box
+               want = setmetatable({}, {__mode = 'k'}),   -- what its owner asked for (shown or not)
+               cov = setmetatable({}, {__mode = 'k'}),    -- hidden by us because it's covered
+               owner = setmetatable({}, {__mode = 'k'})}  -- which window made it
+do
+    local tnew, inew = texts.new, images.new
+    local tshow, thide, tvis, tdestroy = texts.show, texts.hide, texts.visible, texts.destroy
+    LAYER.tshow, LAYER.thide = tshow, thide
+    LAYER.tvis = tvis
+    local function show(t) LAYER.want[t] = true if not LAYER.cov[t] then tshow(t) end end
+    local function hide(t) LAYER.want[t] = false thide(t) end
+    texts.new = function(...)
+        local o = tnew(...)
+        LAYER.all[o] = true
+        LAYER.want[o] = tvis(o) and true or false
+        -- put show/hide on the box itself so every t:show() / t:hide() comes through here
+        if type(o) == 'table' then rawset(o, 'show', show) rawset(o, 'hide', hide) end
+        if LAYER.capture then table.insert(LAYER.capture, o) end
+        return o
+    end
+    texts.show, texts.hide = show, hide
+    texts.destroy = function(t) LAYER.all[t], LAYER.want[t], LAYER.cov[t], LAYER.owner[t] = nil, nil, nil, nil return tdestroy(t) end
+    images.new = function(...) local o = inew(...) if LAYER.capture then table.insert(LAYER.capture, o) end return o end
+end
 local packets = require('packets')
 local config  = require('config')
 local res     = require('resources')
@@ -61,6 +93,15 @@ local defaults = {
     options = {x = 480, y = 150},
     items   = {x = 520, y = 150},  -- item search window
     charwin = {x = 560, y = 150},  -- character window
+    mountwin = {x = 600, y = 150}, -- mount guide
+    journalwin = {x = 640, y = 150}, -- journal (story, quests, tracked)
+    tracker = {x = 1500, y = 300},   -- on-screen list of tracked quests
+    quest_tracker = true,
+    theme   = 'dark',  -- 'dark' (FFXIV style) or 'blue' (FFXI style)
+    jr_closed = {},   -- quest areas folded shut in the Journal
+    radar   = {x = 1500, y = 560},  -- Find radar for a quest or mission start
+    map_size = 300,
+    facing_flip = false, -- if your arrow on the map turns the wrong way, //hy map flip                  -- Find box size when a map picture is shown
     xivparty_icons = true,  -- use icons/jobIcons and icons/buffIcons when they're there
     queue   = true,   -- press during a cast: fires when the cast ends
     queue_delay = 2.5, -- seconds after the cast before the queued action goes
@@ -83,6 +124,19 @@ local defaults = {
     effects = {x = 0, y = 0, own = false}, -- debuff/buff icons: own = moved away from the target bar
 }
 local settings = config.load(defaults)
+
+-- colors for the two looks. Dark = FFXIV's dark windows with gold trim; blue = FFXI's menus.
+C.THEMES = {
+    dark = {bg = {24, 24, 26}, search = {10, 10, 12}, hl = {92, 80, 52}, tab_on = {96, 84, 54}, tab_on_text = {255, 228, 160},
+            tab_off = {34, 34, 36}, tab_off_text = {185, 185, 185}, button = {52, 52, 55}, close = {66, 60, 50},
+            focus = {44, 34, 50}, accent = {230, 200, 130}, panel = 'panel_dark.png'},
+    blue = {bg = {16, 28, 72}, search = {8, 14, 36}, hl = {80, 110, 190}, tab_on = {95, 125, 205}, tab_on_text = {255, 235, 150},
+            tab_off = {30, 44, 92}, tab_off_text = {190, 200, 230}, button = {45, 65, 130}, close = {60, 80, 150},
+            focus = {40, 20, 60}, accent = {255, 225, 130}, panel = 'panel.png'},
+}
+C.TH = C.THEMES[settings.theme] or C.THEMES.dark
+function C.col(name) local c = C.TH[name] return c[1], c[2], c[3] end
+C.PANEL = C.TH.panel
 
 C.SLOTS = 10
 C.DIK_LSHIFT, C.DIK_RSHIFT = 42, 54
@@ -483,7 +537,18 @@ local function icon_for(slot)
                 end
             end
         elseif cmd:find('^/heal') then kind = 'heal'
-        elseif cmd:find('^//gs equip') or cmd:find('^/equipset') or cmd:find('^/lockstyle') then kind = 'gear'
+        end
+        if not path and kind == 'basic' then
+            if cmd:find('^/mount') or cmd:find('^/dismount') or cmd:find('^//hy mount') then kind = 'mount'
+            elseif cmd:find('^//gs equip') or cmd:find('^/equipset') or cmd:find('^/lockstyle') then kind = 'gear' end
+        end
+        -- Mount Roulette can have its own picture: icons/custom/Mount Roulette.png
+        if not path and cmd:find('^//hy mount random') and windower.file_exists(C.ICON_DIR .. 'custom/Mount Roulette.png') then
+            path = C.ICON_DIR .. 'custom/Mount Roulette.png'
+        end
+        -- icons/custom/<kind>.png replaces a built-in icon (e.g. custom/mount.png)
+        if not path and windower.file_exists(C.ICON_DIR .. 'custom/' .. kind .. '.png') then
+            path = C.ICON_DIR .. 'custom/' .. kind .. '.png'
         end
         path = path or (C.ICON_DIR .. kind .. '.png')
     end
@@ -547,6 +612,10 @@ local function default_keys_text()
     L[#L + 1] = "    ['f']         = 'focus',"
     L[#L + 1] = "    ['shift+f']   = 'focus target',"
     L[#L + 1] = "    ['scrolllock'] = 'hide ui',"
+    L[#L + 1] = "    ['i']         = 'items',"
+    L[#L + 1] = "    ['c']         = 'character',"
+    L[#L + 1] = "    ['m']         = 'mounts',"
+    L[#L + 1] = "    ['j']         = 'journal',"
     L[#L + 1] = '}'
     return table.concat(L, '\n') .. '\n'
 end
@@ -586,6 +655,9 @@ local function parse_action(v)
     if low == 'hide ui' or low == 'hideui' then return {kind = 'hideui'} end
     if low == 'items' or low == 'item search' then return {kind = 'items'} end
     if low == 'character' or low == 'char' then return {kind = 'char'} end
+    if low == 'mounts' or low == 'mount' then return {kind = 'mounts'} end
+    if low == 'journal' or low == 'quests' then return {kind = 'journal'} end
+    if low == 'map' or low == 'my map' then return {kind = 'cmd', cmd = '//hy map'} end
     if s:sub(1, 1) == '/' then return {kind = 'cmd', cmd = s} end
     return nil
 end
@@ -657,6 +729,37 @@ local function save_keys()
     if not f then msg('Could not write data/keys.lua') return end
     f:write(table.concat(L, '\n') .. '\n')
     f:close()
+end
+
+-- give newer windows their default key once, if nothing uses that key or action yet.
+-- If you remove one later it stays removed (remembered in settings.keys_added).
+C.NEW_KEYS = {{'i', 'items'}, {'c', 'character'}, {'m', 'mounts'}, {'j', 'journal'}}
+function C.add_new_keys()
+    settings.keys_added = settings.keys_added or {}
+    local changed, added = false, {}
+    for _, nk in ipairs(C.NEW_KEYS) do
+        local combo, src = nk[1], nk[2]
+        if not settings.keys_added[src] then
+            local bound = false
+            for _, a in pairs(keymap) do if a.src and a.src:lower() == src then bound = true end end
+            if not bound and not keymap[combo] then
+                local act = parse_action(src)
+                if act then
+                    act.src = src
+                    keymap[combo] = act
+                    changed = true
+                    added[#added + 1] = combo:upper() .. ' = ' .. src
+                end
+            end
+            settings.keys_added[src] = true
+        end
+    end
+    if changed then
+        rebuild_key_index()
+        save_keys()
+        msg('New keys: ' .. table.concat(added, ', ') .. ' (change them in Options > Keys)')
+    end
+    config.save(settings)
 end
 
 -- short text for a key combo: 'shift+1' -> 'S1', 'ctrl+alt+q' -> 'CAQ'
@@ -1095,6 +1198,58 @@ local function update_states()
 end
 
 ---------------------------------------------------------------- tooltip text
+-- which jobs can use a spell / ability / weapon skill: "Jobs: WHM 1*, RDM 3, SCH 5"
+-- (* = your main or support job). Abilities and WS come from data/jobsets.lua.
+function C.jobsets()
+    if C.js == nil then
+        local fn = loadfile(C.DATA .. 'jobsets.lua')
+        local ok, t = false, nil
+        if fn then ok, t = pcall(fn) end
+        C.js = (ok and type(t) == 'table') and t or false
+    end
+    return C.js or {ja = {}, ws = {}}
+end
+
+function C.jobs_line(kind, r)
+    local p = windower.ffxi.get_player() or {}
+    local mine = {[p.main_job or ''] = true, [p.sub_job or ''] = true}
+    local list = {}
+    if kind == 'spell' then
+        for jid, lv in pairs(r.levels or {}) do
+            local j = res.jobs[jid]
+            if j and j.ens and lv and lv > 0 and lv < 1000 then list[#list + 1] = {j.ens, lv} end
+        end
+    elseif kind == 'ja' or kind == 'pet' then
+        for _, e in ipairs(C.jobsets().ja[r.id] or {}) do
+            if e[1] ~= 'MON' and e[1] ~= 'NONE' then list[#list + 1] = {e[1], e[2]} end
+        end
+    elseif kind == 'ws' then
+        local w = C.jobsets().ws[r.id]
+        if w then
+            local L = {}
+            for _, j in ipairs(w.jobs or {}) do L[#L + 1] = j .. (mine[j] and '*' or '') end
+            if #L == 0 then return nil end
+            local text = 'Jobs: ' .. table.concat(L, ' ')
+            return text
+        end
+        return nil
+    end
+    if #list == 0 then return nil end
+    table.sort(list, function(a, b) return a[2] < b[2] or (a[2] == b[2] and a[1] < b[1]) end)
+    local L = {}
+    for i, e in ipairs(list) do
+        L[#L + 1] = e[1] .. ' ' .. e[2] .. (mine[e[1]] and '*' or '')
+    end
+    -- wrap long lists so the tooltip stays narrow
+    local lines, cur = {}, 'Jobs: '
+    for i, t in ipairs(L) do
+        local add = (cur == 'Jobs: ' and '' or ', ') .. t
+        if #cur + #add > 44 then lines[#lines + 1] = cur cur = '      ' .. t else cur = cur .. add end
+    end
+    lines[#lines + 1] = cur
+    return table.concat(lines, '\n')
+end
+
 local function tooltip_text(slot)
     if not slot or not slot.cmd then return nil end
     if slot.cmd:find('|', 1, true) then
@@ -1128,6 +1283,8 @@ local function tooltip_text(slot)
     elseif info.kind == 'ws' then
         L[#L + 1] = 'Weapon skill   TP 1000+'
     end
+    local jl = C.jobs_line(info.kind, r)
+    if jl and r.type ~= 'Trust' then L[#L + 1] = jl end
     local tgs = {}
     for k in pairs(r.targets or {}) do tgs[#tgs + 1] = k end
     if #tgs > 0 then table.sort(tgs) L[#L + 1] = 'Target: ' .. table.concat(tgs, ', ') end
@@ -1323,7 +1480,7 @@ G.SP1 = {WAR = 'Mighty Strikes', MNK = 'Hundred Fists', WHM = 'Benediction', BLM
 
 function G.panel_box(pad)
     local b = new_box('', pad or 4)
-    b:bg_color(16, 28, 72) b:bg_alpha(215)
+    b:bg_color(C.col('bg')) b:bg_alpha(215)
     b:stroke_width(1) b:stroke_alpha(200)
     return b
 end
@@ -1659,6 +1816,8 @@ local function build_list()
         {name = 'Assist',     cmd = '/assist <t>'},
         {name = 'Ranged',     cmd = '/shoot <t>'},
         {name = 'Lock on',    cmd = '/lockon <t>'},
+        {name = 'Mount Roulette', cmd = '//hy mount random'},
+        {name = 'Dismount',   cmd = '/dismount'},
     }) do
         list[#list + 1] = {name = e.name, kind = 'Basic', level = 0, cmd = e.cmd}
     end
@@ -1714,7 +1873,7 @@ local function ffxi_text(b)
     return b
 end
 local function ffxi_button(b)
-    b:bg_color(45, 65, 130)
+    b:bg_color(C.col('button'))
     b:bg_alpha(220)
     b:stroke_width(1)
     b:stroke_alpha(200)
@@ -1723,9 +1882,9 @@ end
 -- tabs look like buttons; the open one is brighter with yellow text
 local function ffxi_tab(b, active)
     if active then
-        b:bg_color(95, 125, 205) b:bg_alpha(240) b:color(255, 235, 150)
+        b:bg_color(C.col('tab_on')) b:bg_alpha(240) b:color(C.col('tab_on_text'))
     else
-        b:bg_color(30, 44, 92) b:bg_alpha(210) b:color(190, 200, 230)
+        b:bg_color(C.col('tab_off')) b:bg_alpha(210) b:color(C.col('tab_off_text'))
     end
 end
 -- the window's title doubles as its drag handle (full width, so it's easy to grab)
@@ -1738,7 +1897,7 @@ end
 
 local function create_editor()
     ed.panel = images.new({pos = {x = 0, y = 0}, size = {width = 400, height = 520},
-                           texture = {path = C.ICON_DIR .. 'panel.png', fit = false}, draggable = false})
+                           texture = {path = C.ICON_DIR .. C.PANEL, fit = false}, draggable = false})
     ed.title = ffxi_title('Hydaelyn Editor')
     for i, c in ipairs(C.CATS) do ed.cats[i] = ffxi_button(new_box(c, 4)) end
     ed.barlabel = ffxi_text(new_box('Editing bar:', 3))
@@ -1749,7 +1908,7 @@ local function create_editor()
     ed.done = ffxi_button(new_box(' Done ', 4))
     ed.macro = ffxi_button(new_box(' Macro: Off ', 3))
     ed.search = ffxi_text(new_box('', 3))
-    ed.search:bg_color(8, 14, 36) ed.search:bg_alpha(235)
+    ed.search:bg_color(C.col('search')) ed.search:bg_alpha(235)
     for i = 1, C.ROWS do
         -- small icon beside each action in the list (same icon the bar will use)
         ed.icons[i] = images.new({pos = {x = 0, y = 0}, size = {width = 18, height = 18},
@@ -1839,7 +1998,7 @@ local function draw_editor()
         end
         if li and li == editor.selected then
             ed.rows[r]:color(255, 255, 255)
-            ed.rows[r]:bg_color(80, 110, 190)
+            ed.rows[r]:bg_color(C.col('hl'))
             ed.rows[r]:bg_alpha(190)
         else
             ed.rows[r]:color(235, 238, 248)
@@ -1871,6 +2030,7 @@ local function open_editor(on)
         editor.scroll, editor.selected = 0, nil
         editor_show(true)
         draw_editor()
+        LAYER.raise('editor')
         msg('Editor open. Click an action, then a slot. //hy edit to close.')
     else
         editor_show(false)
@@ -2053,7 +2213,7 @@ local function create_target()
         tgt.btm[i]:color(255, 225, 130)
     end
     tgt.ehandle = new_box('Effects (drag)', 3)
-    tgt.ehandle:bg_color(16, 28, 72) tgt.ehandle:bg_alpha(215) tgt.ehandle:color(255, 225, 130)
+    tgt.ehandle:bg_color(C.col('bg')) tgt.ehandle:bg_alpha(215) tgt.ehandle:color(255, 225, 130)
 end
 
 local function target_place()
@@ -2386,7 +2546,7 @@ end
 
 local function create_enemies()
     en.title = new_box('Enemies', 3)
-    en.title:bg_color(16, 28, 72) en.title:bg_alpha(220)
+    en.title:bg_color(C.col('bg')) en.title:bg_alpha(220)
     en.title:stroke_width(1) en.title:stroke_alpha(200)
     for i = 1, C.ENEMY_ROWS do
         en.bgs[i] = bar_image(170, 4)
@@ -2395,7 +2555,7 @@ local function create_enemies()
         en.marks = en.marks or {}
         en.marks[i] = bar_image(5, 18)
         local b = new_box('', 3)
-        b:bg_color(16, 28, 72) b:bg_alpha(170)
+        b:bg_color(C.col('bg')) b:bg_alpha(170)
         b:stroke_width(1) b:stroke_alpha(200)
         en.rows[i] = b
     end
@@ -2489,7 +2649,7 @@ local function create_focus()
     fc.grip = new_box('::', 3)
     fc.grip:color(180, 180, 180)
     fc.name = new_box('', 3)
-    fc.name:bg_color(40, 20, 60) fc.name:bg_alpha(200)
+    fc.name:bg_color(C.col('focus')) fc.name:bg_alpha(200)
     fc.name:stroke_width(1) fc.name:stroke_alpha(200)
     fc.bg = bar_image(200, 6)
     fc.bg:color(15, 15, 22) fc.bg:alpha(210)
@@ -2584,7 +2744,10 @@ function G.set_move(on)
         msg('Move mode off. Positions saved.')
     end
     if refresh then refresh() end
-    update_target() update_enemies() update_focus() G.update_gauge() G.update_cd()
+    update_target() update_enemies() update_focus() G.update_gauge() G.update_cd() G.jr_trk_draw()
+    if on and not G.rd.target then G.rd.target, G.rd.sample = {label = 'Find (drag title)', zid = -1}, true end
+    if not on and G.rd.sample then G.rd.target, G.rd.sample = nil, nil G.rd_hide() end
+    G.rd_draw()
 end
 
 ---------------------------------------------------------------- options window
@@ -2614,6 +2777,9 @@ for _, a in ipairs({
     {label = 'Hide all Hydaelyn', src = 'hide ui'},
     {label = 'Item search',     src = 'items'},
     {label = 'Character',       src = 'character'},
+    {label = 'Mounts',          src = 'mounts'},
+    {label = 'Journal',         src = 'journal'},
+    {label = 'My map',          src = 'map'},
     {label = 'Mark target 1',   src = '//hy mark 1'},
     {label = 'Mark target 2',   src = '//hy mark 2'},
     {label = 'Mark target 3',   src = '//hy mark 3'},
@@ -2711,6 +2877,21 @@ local OPT_ITEMS = {
         {label = 'Fade out of combat',   value = onoff('combat_fade'), change = flip('combat_fade')},
         {label = 'Faded bars show',      value = function() return settings.fade_alpha .. '%' end,
          change = cycle_num('fade_alpha', 10, 80, 10)},
+        {label = 'Look',                 value = function() return settings.theme == 'blue' and 'Blue (FFXI)' or 'Dark (FFXIV)' end,
+         change = function()
+             settings.theme = (settings.theme == 'blue') and 'dark' or 'blue'
+             config.save(settings)
+             msg('Switching look...')
+             windower.send_command('lua r hydaelyn')
+         end},
+        {label = 'Find map size',        value = function() return (settings.map_size or 300) .. 'px' end,
+         change = function()
+             local n = (tonumber(settings.map_size) or 300) + 60
+             if n > 900 then n = 240 end
+             settings.map_size = n config.save(settings) G.rd_draw()
+         end},
+        {label = 'Quest tracker',        value = onoff('quest_tracker'),
+         change = function() settings.quest_tracker = not settings.quest_tracker config.save(settings) G.jr_trk_draw() end},
         {label = 'Job gauge + SP ready', value = onoff('job_gauge'), change = flip('job_gauge')},
         {label = 'Cooldown list',        value = onoff('cd_list'),   change = flip('cd_list')},
         {label = 'Damage numbers',       value = onoff('flytext'),   change = flip('flytext')},
@@ -2752,10 +2933,10 @@ local OPT_ITEMS = {
 
 local function create_options()
     opt.panel = images.new({pos = {x = 0, y = 0}, size = {width = 400, height = 520},
-                            texture = {path = C.ICON_DIR .. 'panel.png', fit = false}, draggable = false})
+                            texture = {path = C.ICON_DIR .. C.PANEL, fit = false}, draggable = false})
     opt.title = ffxi_title('Hydaelyn Options')
     opt.search = ffxi_text(new_box('', 3))
-    opt.search:bg_color(8, 14, 36) opt.search:bg_alpha(235)
+    opt.search:bg_color(C.col('search')) opt.search:bg_alpha(235)
     for i, t in ipairs(C.OPT_TABS) do opt.tabs[i] = ffxi_button(new_box(t, 4)) end
     for i = 1, C.OPT_ROWS do opt.rows[i] = ffxi_text(new_box('', 3)) end
     opt.close = ffxi_button(new_box(' X ', 4))
@@ -2823,7 +3004,7 @@ local function draw_options()
             if opt.tab == 'Keys' then
                 if opt.capture == it.src then
                     val = 'press a key...'
-                    row:bg_color(80, 110, 190) row:bg_alpha(190) row:color(255, 255, 255)
+                    row:bg_color(C.col('hl')) row:bg_alpha(190) row:color(255, 255, 255)
                 else
                     local ks = keys_for(it.src)
                     local shown = {}
@@ -2861,6 +3042,7 @@ local function options_open(on)
         opt.scroll = 0
         options_show(true)
         draw_options()
+        if LAYER.raise then LAYER.raise('options') end
     else
         options_show(false)
     end
@@ -3068,12 +3250,12 @@ end
 function G.inv_create()
     local v = G.inv
     v.panel = images.new({pos = {x = 0, y = 0}, size = {width = 400, height = 520},
-                          texture = {path = C.ICON_DIR .. 'panel.png', fit = false}, draggable = false})
+                          texture = {path = C.ICON_DIR .. C.PANEL, fit = false}, draggable = false})
     v.title = ffxi_title('Item Search')
     v.close = ffxi_button(new_box(' X ', 4))
     v.close:bold(true)
     v.search = ffxi_text(new_box('', 3))
-    v.search:bg_color(8, 14, 36) v.search:bg_alpha(235)
+    v.search:bg_color(C.col('search')) v.search:bg_alpha(235)
     for i, t in ipairs(C.INV_TABS) do v.tabs[i] = ffxi_button(new_box(t, 4)) end
     for i = 1, C.INV_ROWS do
         v.rows[i] = ffxi_text(new_box('', 3))
@@ -3139,7 +3321,7 @@ function G.inv_draw()
         end
         row:pos(x + 22, ry)
         if e and v.sel == e.id then
-            row:bg_color(80, 110, 190) row:bg_alpha(190) row:color(255, 255, 255)
+            row:bg_color(C.col('hl')) row:bg_alpha(190) row:color(255, 255, 255)
         else
             row:bg_alpha(0) row:color(235, 238, 248)
         end
@@ -3176,6 +3358,7 @@ function G.inv_open(on)
         v.scroll, v.sel = 0, nil
         G.inv_show(true)
         G.inv_draw()
+        if LAYER.raise then LAYER.raise('items') end
     else
         G.inv_show(false)
     end
@@ -3275,7 +3458,7 @@ end
 function G.char_create()
     local v = G.char
     v.panel = images.new({pos = {x = 0, y = 0}, size = {width = 400, height = 520},
-                          texture = {path = C.ICON_DIR .. 'panel.png', fit = false}, draggable = false})
+                          texture = {path = C.ICON_DIR .. C.PANEL, fit = false}, draggable = false})
     v.title = ffxi_title('Character')
     v.close = ffxi_button(new_box(' X ', 4))
     v.close:bold(true)
@@ -3483,6 +3666,7 @@ function G.char_open(on)
         end
         G.char_show(true)
         G.char_draw()
+        if LAYER.raise then LAYER.raise('char') end
     else
         G.char_show(false)
     end
@@ -3515,9 +3699,907 @@ function G.char_mouse(type, x, y, delta)
     return v.panel:hover(x, y)
 end
 
+---------------------------------------------------------------- mount guide (like FFXIV's)
+-- Lists the mounts you own (from your key items). Click to ride, drag onto a hotbar slot.
+C.MOUNT_ROWS = 14
+G.mnt = {open = false, list = {}, scroll = 0, rows = {}, icons = {}}
+
+-- your mounts: key items in the Mounts group, "♪Raptor companion" -> "Raptor"
+function G.mnt_build()
+    local out, seen = {}, {}
+    -- mount names the game knows: "raptor" -> "Raptor"
+    local known = {}
+    for _, m in pairs(res.mounts or {}) do if type(m) == 'table' and m.en then known[m.en:lower()] = m.en end end
+    for _, id in pairs(windower.ffxi.get_key_items() or {}) do
+        local ki = res.key_items[id]
+        local en = ki and ki.en
+        if en then
+            local base = en:gsub('\226\153\170', ''):gsub('^[^%w]+', ''):gsub('%s+[Cc]ompanion$', '')
+            local name = known[base:lower()]
+            if not name and (ki.category == 'Mounts' or en:lower():find('companion$')) then name = base end
+            if en:lower() == 'chocobo license' then name = known['chocobo'] or 'Chocobo' end
+            if name and name ~= '' and not name:lower():find('whistle') and not seen[name:lower()] then
+                seen[name:lower()] = true
+                out[#out + 1] = name
+            end
+        end
+    end
+    table.sort(out, function(a, b) return a:lower() < b:lower() end)
+    G.mnt.list = out
+end
+
+function G.mnt_cmd(name) return '/mount "' .. name .. '"' end
+
+function G.mnt_ride(name)
+    if not name then
+        local l = G.mnt.list
+        if #l == 0 then msg('No mounts found.') return end
+        name = l[math.random(#l)]
+    end
+    windower.send_command('input ' .. G.mnt_cmd(name))
+end
+
+function G.mnt_create()
+    local v = G.mnt
+    v.panel = images.new({pos = {x = 0, y = 0}, size = {width = 400, height = 520},
+                          texture = {path = C.ICON_DIR .. C.PANEL, fit = false}, draggable = false})
+    v.title = ffxi_title('Mounts')
+    v.close = ffxi_button(new_box(' X ', 4))
+    v.close:bold(true)
+    v.random = ffxi_button(new_box(' Random ', 4))
+    v.dismount = ffxi_button(new_box(' Dismount ', 4))
+    for i = 1, C.MOUNT_ROWS do
+        v.rows[i] = ffxi_text(new_box('', 6))
+        local mi = windower.file_exists(C.ICON_DIR .. 'custom/mount.png') and (C.ICON_DIR .. 'custom/mount.png')
+                   or (C.ICON_DIR .. 'mount.png')
+        v.icons[i] = images.new({pos = {x = 0, y = 0}, size = {width = 24, height = 24},
+                                 texture = {path = mi, fit = false}, draggable = false})
+    end
+    v.up   = ffxi_button(new_box(' Up ', 4))
+    v.down = ffxi_button(new_box(' Down ', 4))
+    v.info = ffxi_text(new_box('', 4))
+end
+
+function G.mnt_show(on)
+    local v = G.mnt
+    local all = {v.panel, v.title, v.close, v.random, v.dismount, v.up, v.down, v.info}
+    for _, b in ipairs(v.rows) do all[#all + 1] = b end
+    for _, b in ipairs(all) do if on then b:show() else b:hide() end end
+    if not on then for _, b in ipairs(v.icons) do b:hide() end end
+end
+
+function G.mnt_draw()
+    local v = G.mnt
+    if not v.open then return end
+    local x, y = settings.mountwin.x, settings.mountwin.y
+    v.panel:pos(x - 10, y - 10)
+    v.title:pos(x - 4, y - 6)
+    v.close:pos(x + 352, y - 5)
+    v.random:pos(x, y + 30)
+    v.dismount:pos(x + 84, y + 30)
+    local max_scroll = math.max(0, #v.list - C.MOUNT_ROWS)
+    v.scroll = math.max(0, math.min(v.scroll, max_scroll))
+    for r = 1, C.MOUNT_ROWS do
+        local name = v.list[v.scroll + r]
+        local ry = y + 62 + (r - 1) * 26
+        if name then
+            v.rows[r]:text(string.format('%-38s', name))
+            -- icons/custom/<Mount>.png if you have one, else the general mount icon
+            local own = custom_icon(name)
+            local def = windower.file_exists(C.ICON_DIR .. 'custom/mount.png') and (C.ICON_DIR .. 'custom/mount.png')
+                        or (C.ICON_DIR .. 'mount.png')
+            v.icons[r]:path(own or def)
+            v.icons[r]:pos(x, ry) v.icons[r]:show()
+        else
+            v.rows[r]:text(string.format('%-38s', ''))
+            v.icons[r]:hide()
+        end
+        v.rows[r]:pos(x + 30, ry)
+    end
+    local by = y + 62 + C.MOUNT_ROWS * 26 + 6
+    v.up:pos(x, by)
+    v.down:pos(x + 50, by)
+    local p = windower.ffxi.get_player()
+    local riding = p and p.status == 85
+    v.info:text(string.format('%d mounts%s\nClick to ride. Drag any of these, or Random, to a hotbar.', #v.list, riding and '  (riding)' or ''))
+    v.info:pos(x, by + 26)
+end
+
+function G.mnt_open(on)
+    local v = G.mnt
+    v.open = on
+    if on then
+        G.mnt_build()
+        v.scroll = 0
+        G.mnt_show(true)
+        G.mnt_draw()
+        if LAYER.raise then LAYER.raise('mount') end
+    else
+        G.mnt_show(false)
+    end
+end
+
+function G.mnt_mouse(type, x, y, delta)
+    local v = G.mnt
+    if not v.open then return false end
+    if type == 10 then
+        if v.panel:hover(x, y) then v.scroll = v.scroll + (delta > 0 and -3 or 3) G.mnt_draw() return true end
+        return false
+    end
+    if type ~= 1 and type ~= 4 then return false end
+    if v.close:hover(x, y) then G.mnt_open(false) return true end
+    -- Random and Dismount: click to use, or drag onto a hotbar slot
+    if type == 1 and v.random:hover(x, y) then
+        G.inv.press = {e = {name = 'Mount Roulette'}, x = x, y = y, moved = false,
+                       slot = {label = 'Roulette', cmd = '//hy mount random'},
+                       click = function() G.mnt_build() G.mnt_ride(nil) end}
+        return true
+    end
+    if type == 1 and v.dismount:hover(x, y) then
+        G.inv.press = {e = {name = 'Dismount'}, x = x, y = y, moved = false,
+                       slot = {label = 'Dismount', cmd = '/dismount'},
+                       click = function() windower.send_command('input /dismount') end}
+        return true
+    end
+    if v.up:hover(x, y) then v.scroll = v.scroll - C.MOUNT_ROWS G.mnt_draw() return true end
+    if v.down:hover(x, y) then v.scroll = v.scroll + C.MOUNT_ROWS G.mnt_draw() return true end
+    for r = 1, C.MOUNT_ROWS do
+        local name = v.list[v.scroll + r]
+        if name and (v.rows[r]:hover(x, y) or v.icons[r]:hover(x, y)) then
+            if type == 1 then
+                -- press: drag to a hotbar, or a plain click rides (handled on release)
+                G.inv.press = {e = {name = name}, x = x, y = y, moved = false,
+                               slot = {label = make_label(name), cmd = G.mnt_cmd(name)},
+                               click = function() G.mnt_ride(name) end}
+            end
+            return true
+        end
+    end
+    return v.panel:hover(x, y)
+end
+
+---------------------------------------------------------------- journal: story progress, quests and a tracker
+-- The game sends your mission and quest log in packet 0x056 when you log in or zone.
+-- Names come from data/questdata.lua (built from LandSandBoat's lists).
+C.JR_ROWS = 18
+C.JR_TABS = {'Story', 'Quests', 'Tracked'}
+C.JR_QUEST_PORTS = {[0x50] = 'sandoria', [0x58] = 'bastok', [0x60] = 'windurst', [0x68] = 'jeuno',
+                    [0x70] = 'other_areas', [0x78] = 'outlands', [0x80] = 'aht_urhgan', [0x88] = 'crystal_war',
+                    [0xE0] = 'abyssea', [0xF0] = 'adoulin', [0x100] = 'coalition'}
+C.JR_DONE_PORTS  = {[0x90] = 'sandoria', [0x98] = 'bastok', [0xA0] = 'windurst', [0xA8] = 'jeuno',
+                    [0xB0] = 'other_areas', [0xB8] = 'outlands', [0xC0] = 'aht_urhgan', [0xC8] = 'crystal_war',
+                    [0xE8] = 'abyssea', [0xF8] = 'adoulin', [0x108] = 'coalition'}
+C.JR_AREA_NAME = {sandoria = "San d'Oria", bastok = 'Bastok', windurst = 'Windurst', jeuno = 'Jeuno',
+                  other_areas = 'Other Areas', outlands = 'Outlands', aht_urhgan = 'Aht Urhgan',
+                  crystal_war = 'Crystal War', abyssea = 'Abyssea', adoulin = 'Adoulin', coalition = 'Coalition'}
+C.JR_AREA_ORDER = {'sandoria', 'bastok', 'windurst', 'jeuno', 'other_areas', 'outlands', 'aht_urhgan',
+                   'crystal_war', 'abyssea', 'adoulin', 'coalition'}
+C.JR_NATIONS = {[0] = {"San d'Oria", 'sandoria'}, [1] = {'Bastok', 'bastok'}, [2] = {'Windurst', 'windurst'}}
+G.jr = {open = false, tab = 'Story', scroll = 0, rows = {}, tabs = {}, story = {}, cur = {}, done = {},
+        tracked = {}, names = nil, sel = nil, lines = {}, trk = {}}
+
+function G.jr_names()
+    if G.jr.names == nil then
+        local fn = loadfile(C.DATA .. 'questdata.lua')
+        local ok, t = false, nil
+        if fn then ok, t = pcall(fn) end
+        G.jr.names = (ok and type(t) == 'table') and t or false
+    end
+    return G.jr.names or {missions = {}, quests = {}}
+end
+
+function G.jr_mission(line, id)
+    if not id or id == 65535 or id == 0xFFFFFFFF then return nil end
+    local t = G.jr_names().missions[line] or {}
+    return t[id] or ('Mission #' .. id)
+end
+
+-- where a quest starts / where a mission begins: "Deraquien, Southern San d'Oria"
+function G.jr_where(kind, key, id)
+    local t = G.jr_names()[kind] or {}
+    local e = (t[key] or {})[id]
+    if not e then return nil end
+    return e.npc and (e.npc .. ', ' .. e.zone) or e.zone
+end
+
+function G.jr_quest(area, id)
+    local t = G.jr_names().quests[area] or {}
+    return t[id] or ('Quest #' .. id)
+end
+
+-- bits set in 8 words -> {[id] = true}
+function G.jr_bits(w, words)
+    local set = {}
+    for i = 0, words - 1 do
+        local v = w[i] or 0
+        if v ~= 0 then
+            for b = 0, 31 do
+                if bit.band(v, bit.lshift(1, b)) ~= 0 then set[i * 32 + b] = true end
+            end
+        end
+    end
+    return set
+end
+
+function G.jr_packet(data)
+    if #data < 0x26 then return end
+    local port = data:unpack('H', 0x25)
+    local w = {}
+    for i = 0, 7 do w[i] = data:unpack('I', 5 + 4 * i) end
+    local s = G.jr.story
+    if port == 0xFFFF then
+        s.nation, s.nation_mission, s.zilart, s.cop = w[0], w[1], w[2], w[3]
+        local add = data:unpack('H', 25)
+        s.acp = bit.band(add, 0xF)
+        s.amk = bit.band(bit.rshift(add, 4), 0xF)
+        s.asa = bit.band(bit.rshift(add, 8), 0xF)
+        local soa, rov = data:unpack('I', 29), data:unpack('I', 33)
+        s.soa = soa >= 0x6E and math.floor((soa - 0x6E) / 2) or nil
+        s.rov = rov >= 0x6C and (rov - 0x6C) or nil
+        s.got = true
+    elseif C.JR_QUEST_PORTS[port] then
+        local area = C.JR_QUEST_PORTS[port]
+        if area == 'aht_urhgan' then
+            G.jr.cur[area] = G.jr_bits(w, 4)
+            s.toau, s.wotg = w[5], w[6]
+        else
+            G.jr.cur[area] = G.jr_bits(w, 8)
+        end
+    elseif C.JR_DONE_PORTS[port] then
+        G.jr.done[C.JR_DONE_PORTS[port]] = G.jr_bits(w, 8)
+    else
+        return
+    end
+    G.jr_trk_draw()
+    if G.jr.open then G.jr_draw() end
+end
+
+---------------------------------------------------------------- tracked list (saved per character)
+function G.jr_file()
+    local p = windower.ffxi.get_player()
+    return p and (C.DATA .. 'tracked_' .. p.name .. '.lua') or nil
+end
+
+function G.jr_load()
+    G.jr.tracked = {}
+    local f = G.jr_file()
+    if f and windower.file_exists(f) then
+        local fn = loadfile(f)
+        local ok, t = false, nil
+        if fn then ok, t = pcall(fn) end
+        if ok and type(t) == 'table' then G.jr.tracked = t end
+    end
+end
+
+function G.jr_save()
+    local f = G.jr_file()
+    if not f then return end
+    local L = {'-- Hydaelyn tracked quests', 'return {'}
+    for _, e in ipairs(G.jr.tracked) do
+        L[#L + 1] = string.format('    {name = %q, note = %q, area = %s, id = %s, line = %s, mid = %s, where = %s},',
+            e.name or '', e.note or '',
+            e.area and string.format('%q', e.area) or 'nil', e.id and tostring(e.id) or 'nil',
+            e.line and string.format('%q', e.line) or 'nil', e.mid and tostring(e.mid) or 'nil',
+            e.where and string.format('%q', e.where) or 'nil')
+    end
+    L[#L + 1] = '}'
+    local fh = io.open(f, 'w')
+    if fh then fh:write(table.concat(L, '\n') .. '\n') fh:close() end
+end
+
+function G.jr_is_tracked(area, id)
+    for i, e in ipairs(G.jr.tracked) do if e.area == area and e.id == id then return i end end
+end
+
+function G.jr_toggle(area, id)
+    local i = G.jr_is_tracked(area, id)
+    if i then table.remove(G.jr.tracked, i)
+    else G.jr.tracked[#G.jr.tracked + 1] = {name = G.jr_quest(area, id), note = '', area = area, id = id,
+                                            where = G.jr_where('quest_info', area, id)} end
+    G.jr_save()
+    G.jr_trk_draw()
+end
+
+-- the story's current mission id for a storyline ('sandoria', 'cop', ...)
+function G.jr_story_cur(line)
+    local s = G.jr.story
+    if not s.got then return nil end
+    if line == 'sandoria' or line == 'bastok' or line == 'windurst' then return s.nation_mission end
+    return s[line]
+end
+
+function G.jr_done_entry(e)
+    if e.line and e.mid then
+        -- a tracked mission is done once the story has moved past it
+        local cur = G.jr_story_cur(e.line)
+        return cur ~= nil and cur ~= e.mid
+    end
+    return e.area and e.id and G.jr.done[e.area] and G.jr.done[e.area][e.id]
+        and not (G.jr.cur[e.area] and G.jr.cur[e.area][e.id])
+end
+
+function G.jr_mission_tracked(line, mid)
+    for i, e in ipairs(G.jr.tracked) do if e.line == line and e.mid == mid then return i end end
+end
+
+function G.jr_toggle_mission(line, mid)
+    local i = G.jr_mission_tracked(line, mid)
+    if i then table.remove(G.jr.tracked, i)
+    else G.jr.tracked[#G.jr.tracked + 1] = {name = G.jr_mission(line, mid), note = '', line = line, mid = mid,
+                                            where = G.jr_where('mission_info', line, mid)} end
+    G.jr_save()
+    G.jr_trk_draw()
+end
+
+---------------------------------------------------------------- the window
+function G.jr_create()
+    local v = G.jr
+    v.panel = images.new({pos = {x = 0, y = 0}, size = {width = 400, height = 520},
+                          texture = {path = C.ICON_DIR .. C.PANEL, fit = false}, draggable = false})
+    v.title = ffxi_title('Journal')
+    v.close = ffxi_button(new_box(' X ', 4))
+    v.close:bold(true)
+    for i, t in ipairs(C.JR_TABS) do v.tabs[i] = ffxi_button(new_box(t, 4)) end
+    for i = 1, C.JR_ROWS do v.rows[i] = ffxi_text(new_box('', 2)) end
+    v.up   = ffxi_button(new_box(' Up ', 4))
+    v.down = ffxi_button(new_box(' Down ', 4))
+    v.info = ffxi_text(new_box('', 4))
+end
+
+function G.jr_show(on)
+    local v = G.jr
+    local all = {v.panel, v.title, v.close, v.up, v.down, v.info}
+    for _, b in ipairs(v.tabs) do all[#all + 1] = b end
+    for _, b in ipairs(v.rows) do all[#all + 1] = b end
+    for _, b in ipairs(all) do if on then b:show() else b:hide() end end
+end
+
+-- the lines for the current tab: {text, area, id, header, ti}
+function G.jr_build_lines()
+    local v, L, s = G.jr, {}, G.jr.story
+    if v.tab == 'Story' then
+        if not s.got then
+            L[#L + 1] = {text = 'Zone once (or log in again) so the game'}
+            L[#L + 1] = {text = 'sends your mission log.'}
+        else
+            local function row(label, line, id)
+                local name = G.jr_mission(line, id)
+                L[#L + 1] = {text = label, header = true}
+                local mark = (name and G.jr_mission_tracked(line, id)) and '* ' or '  '
+                L[#L + 1] = {text = mark .. (name or 'Not started or finished'), mline = name and line, mid = name and id}
+                local where = name and G.jr_where('mission_info', line, id)
+                if where then L[#L + 1] = {text = '    Starts at: ' .. where, note = true, loc = G.jr_loc('mission_info', line, id)} end
+            end
+            local nat = C.JR_NATIONS[s.nation]
+            if nat then row(nat[1] .. ' (nation)', nat[2], s.nation_mission) end
+            row('Rise of the Zilart', 'zilart', s.zilart)
+            row('Chains of Promathia', 'cop', s.cop)
+            if s.toau then row('Treasures of Aht Urhgan', 'toau', s.toau) end
+            if s.wotg then row('Wings of the Goddess', 'wotg', s.wotg) end
+            row('A Crystalline Prophecy', 'acp', s.acp)
+            row("A Moogle Kupo d'Etat", 'amk', s.amk)
+            row('A Shantotto Ascension', 'asa', s.asa)
+            row('Seekers of Adoulin', 'soa', s.soa)
+            row("Rhapsodies of Vana'diel", 'rov', s.rov)
+        end
+    elseif v.tab == 'Quests' then
+        local any = false
+        for _, area in ipairs(C.JR_AREA_ORDER) do
+            local set = v.cur[area]
+            if set then
+                local ids = {}
+                for id in pairs(set) do ids[#ids + 1] = id end
+                table.sort(ids)
+                if #ids > 0 then
+                    any = true
+                    local closed = settings.jr_closed and settings.jr_closed[area]
+                    L[#L + 1] = {text = (closed and '+ ' or '- ') .. C.JR_AREA_NAME[area] .. ' (' .. #ids .. ')',
+                                 header = true, group = area}
+                    for _, id in ipairs(closed and {} or ids) do
+                        local mark = G.jr_is_tracked(area, id) and '* ' or '  '
+                        L[#L + 1] = {text = mark .. G.jr_quest(area, id), area = area, id = id}
+                        if v.pick and v.pick.area == area and v.pick.id == id then
+                            L[#L + 1] = {text = '    Starts at: ' .. (G.jr_where('quest_info', area, id) or 'unknown'), note = true,
+                                         loc = G.jr_loc('quest_info', area, id)}
+                        end
+                    end
+                end
+            end
+        end
+        if not any then
+            L[#L + 1] = {text = next(v.cur) and 'No quests in progress.' or 'Zone once so the game sends your quest log.'}
+        end
+    else
+        for i, e in ipairs(v.tracked) do
+            local done = G.jr_done_entry(e)
+            L[#L + 1] = {text = (done and '[done] ' or '') .. e.name, ti = i}
+            if e.where then L[#L + 1] = {text = '    Starts at: ' .. e.where, ti = i, note = true,
+                                         loc = (e.area and e.id and G.jr_loc('quest_info', e.area, e.id))
+                                            or (e.line and e.mid and G.jr_loc('mission_info', e.line, e.mid))} end
+            if e.note and e.note ~= '' then L[#L + 1] = {text = '    ' .. e.note, ti = i, note = true} end
+        end
+        if #v.tracked == 0 then
+            L[#L + 1] = {text = 'Nothing tracked yet.'}
+            L[#L + 1] = {text = 'Click a quest on the Quests tab, or'}
+            L[#L + 1] = {text = 'type //hy track <anything>.'}
+        end
+    end
+    v.lines = L
+end
+
+function G.jr_draw()
+    local v = G.jr
+    if not v.open then return end
+    local x, y = settings.journalwin.x, settings.journalwin.y
+    v.panel:pos(x - 10, y - 10)
+    v.title:pos(x - 4, y - 6)
+    v.close:pos(x + 352, y - 5)
+    local cx = x
+    for i, t in ipairs(C.JR_TABS) do
+        v.tabs[i]:pos(cx, y + 30)
+        ffxi_tab(v.tabs[i], t == v.tab)
+        cx = cx + #t * 7 + 24
+    end
+    G.jr_build_lines()
+    local max_scroll = math.max(0, #v.lines - C.JR_ROWS)
+    v.scroll = math.max(0, math.min(v.scroll, max_scroll))
+    for r = 1, C.JR_ROWS do
+        local ln = v.lines[v.scroll + r]
+        local row = v.rows[r]
+        local txt = ln and ln.text or ''
+        if ln and ln.loc then txt = txt:sub(1, 38) .. ' [Find]' end
+        row:text(string.format('%-46s', txt:sub(1, 46)))
+        row:pos(x, y + 62 + (r - 1) * 20)
+        if ln and ln.header then row:color(255, 225, 130)
+        elseif ln and ln.note then row:color(170, 180, 210)
+        elseif ln and ln.ti and v.sel == ln.ti then row:color(130, 200, 255)
+        else row:color(235, 238, 248) end
+    end
+    local by = y + 62 + C.JR_ROWS * 20 + 6
+    v.up:pos(x, by)
+    v.down:pos(x + 50, by)
+    local hint = (v.tab == 'Quests') and 'Click an area to fold it. Click a quest: where it\nstarts, then [Find] for the map. Right-click: track.'
+        or (v.tab == 'Tracked') and 'Click to pick. Right-click removes.\n//hy track note <text> adds a note to it.'
+        or "Right-click a mission to track it (* = tracked).\n'Starts at' is where it begins, not your next step."
+    v.info:text(hint)
+    v.info:pos(x, by + 26)
+end
+
+function G.jr_open(on)
+    local v = G.jr
+    v.open = on
+    if on then
+        v.scroll = 0
+        G.jr_show(true)
+        G.jr_draw()
+        if LAYER.raise then LAYER.raise('journal') end
+    else
+        G.jr_show(false)
+    end
+end
+
+function G.jr_mouse(type, x, y, delta)
+    local v = G.jr
+    if not v.open then return false end
+    if type == 10 then
+        if v.panel:hover(x, y) then v.scroll = v.scroll + (delta > 0 and -3 or 3) G.jr_draw() return true end
+        return false
+    end
+    if type ~= 1 and type ~= 4 then return false end
+    local right = type == 4
+    if v.close:hover(x, y) then G.jr_open(false) return true end
+    for i, t in ipairs(C.JR_TABS) do
+        if v.tabs[i]:hover(x, y) then v.tab, v.scroll = t, 0 G.jr_draw() return true end
+    end
+    if v.up:hover(x, y) then v.scroll = v.scroll - C.JR_ROWS G.jr_draw() return true end
+    if v.down:hover(x, y) then v.scroll = v.scroll + C.JR_ROWS G.jr_draw() return true end
+    for r = 1, C.JR_ROWS do
+        local ln = v.lines[v.scroll + r]
+        if ln and v.rows[r]:hover(x, y) then
+            if ln.mline and ln.mid and right then
+                G.jr_toggle_mission(ln.mline, ln.mid)          -- right-click a mission: track / untrack
+            elseif ln.group then
+                -- click an area name to fold it shut or open it
+                settings.jr_closed = settings.jr_closed or {}
+                settings.jr_closed[ln.group] = not settings.jr_closed[ln.group] or nil
+                config.save(settings)
+            elseif ln.loc and not right then
+                G.rd_set(ln.loc)
+            elseif ln.area and ln.id and right then
+                G.jr_toggle(ln.area, ln.id)                -- right-click: track / untrack
+            elseif ln.area and ln.id then
+                local same = v.pick and v.pick.area == ln.area and v.pick.id == ln.id
+                v.pick = (not same) and {area = ln.area, id = ln.id} or nil   -- click: show who gives it
+            elseif ln.ti then
+                if right then
+                    table.remove(v.tracked, ln.ti)
+                    v.sel = nil
+                    G.jr_save() G.jr_trk_draw()
+                else
+                    v.sel = ln.ti
+                end
+            end
+            G.jr_draw()
+            return true
+        end
+    end
+    return v.panel:hover(x, y)
+end
+
+---------------------------------------------------------------- on-screen tracker (like FFXIV's duty list)
+function G.jr_trk_create()
+    local t = G.jr.trk
+    t.title = new_box('Tracking', 3)
+    t.title:bg_color(C.col('bg')) t.title:bg_alpha(215) t.title:bold(true) t.title:color(255, 225, 130)
+    t.body = new_box('', 4)
+    t.body:bg_color(C.col('bg')) t.body:bg_alpha(170)
+end
+
+function G.jr_trk_draw()
+    local t = G.jr.trk
+    if not t.title then return end
+    local list = G.jr.tracked
+    if not visible or not settings.quest_tracker or (#list == 0 and not G.moving) then
+        t.title:hide() t.body:hide() return
+    end
+    local L = {}
+    for _, e in ipairs(list) do
+        L[#L + 1] = (G.jr_done_entry(e) and '[done] ' or '> ') .. e.name
+        if e.note and e.note ~= '' then L[#L + 1] = '    ' .. e.note
+        elseif e.where then L[#L + 1] = '    Starts at: ' .. e.where end
+    end
+    if #L == 0 then L[1] = '(nothing tracked)' end
+    local x, y = settings.tracker.x, settings.tracker.y
+    t.title:pos(x, y)
+    t.body:text(table.concat(L, '\n'))
+    t.body:pos(x, y + 22)
+    t.title:show() t.body:show()
+end
+
+---------------------------------------------------------------- radar: a small north-up map dot for a quest or mission start
+-- FFXI doesn't let addons draw its map, so this shows you (center) and the spot (gold) with distance and direction.
+G.rd = {target = nil}
+C.RD_SIZE = 170
+
+function G.jr_loc(kind, key, id)
+    local t = G.jr_names()[kind] or {}
+    local e = (t[key] or {})[id]
+    if not e or not e.zid then return nil end
+    return {zid = e.zid, x = e.x, y = e.y, label = e.npc or e.zone, zone = e.zone}
+end
+
+function G.rd_create()
+    local r = G.rd
+    -- same window frame as the other Hydaelyn windows
+    r.panel = images.new({pos = {x = 0, y = 0}, size = {width = 200, height = 200},
+                          texture = {path = C.ICON_DIR .. C.PANEL, fit = false}, draggable = false})
+    r.bg = images.new({pos = {x = 0, y = 0}, size = {width = C.RD_SIZE, height = C.RD_SIZE},
+                       texture = {path = C.ICON_DIR .. 'white.png', fit = false}, draggable = false})
+    r.bg:color(C.col('search')) r.bg:alpha(220)
+    r.map = images.new({pos = {x = 0, y = 0}, size = {width = C.RD_SIZE, height = C.RD_SIZE},
+                        texture = {path = C.ICON_DIR .. 'empty.png', fit = false}, draggable = false})
+    r.ring = images.new({pos = {x = 0, y = 0}, size = {width = C.RD_SIZE, height = C.RD_SIZE},
+                         texture = {path = C.ICON_DIR .. 'frame_radar.png', fit = false}, draggable = false})
+    r.ring:alpha(120)
+    r.me = images.new({pos = {x = 0, y = 0}, size = {width = 26, height = 26},
+                       texture = {path = C.ICON_DIR .. 'me.png', fit = false}, draggable = false})
+    r.dot = images.new({pos = {x = 0, y = 0}, size = {width = 22, height = 22},
+                        texture = {path = C.ICON_DIR .. 'pin.png', fit = false}, draggable = false})
+    r.title = ffxi_text(new_box('Find', 5))
+    r.title:bold(true) r.title:color(255, 255, 255)
+    r.north = new_box('N', 0)
+    r.north:bg_alpha(0) r.north:bold(true) r.north:color(255, 255, 255) r.north:stroke_width(2) r.north:stroke_alpha(255)
+    r.info = ffxi_text(new_box('', 4))
+    r.close = ffxi_button(new_box(' X ', 4))
+    r.close:bold(true)
+end
+
+-- the frame, title and X around a box S wide at x0, y0 (title band above, info line below)
+function G.rd_frame(x0, y0, S, label)
+    local r = G.rd
+    r.panel:size(S + 20, S + 80) r.panel:pos(x0 - 10, y0 - 40) r.panel:show()
+    local w = math.floor((S - 40) / 7)
+    r.title:text(string.format('%-' .. w .. 's', ('Find: ' .. (label or '?')):sub(1, w)))
+    r.title:pos(x0 - 4, y0 - 36) r.title:show()
+    r.close:pos(x0 + S - 28, y0 - 35) r.close:show()
+end
+
+function G.rd_hide()
+    local r = G.rd
+    if not r.bg then return end
+    for _, o in ipairs({r.panel, r.bg, r.map, r.ring, r.me, r.dot, r.title, r.north, r.info, r.close}) do o:hide() end
+end
+
+function G.rd_set(loc)
+    G.rd.target = loc
+    if not loc then G.rd_hide() msg('Find: off') return end
+    msg('Find: ' .. (loc.label or '?') .. ', ' .. (loc.zone or ''))
+    G.rd_draw()
+end
+
+-- map pictures (maps/<zone>_<map>.png) and where each zone sits on them (data/maps.lua)
+C.MAP_DIR = windower.addon_path .. 'maps/'
+function G.map_cal()
+    if G.rd.cal == nil then
+        local fn = loadfile(C.DATA .. 'maps.lua')
+        local ok, t = false, nil
+        if fn then ok, t = pcall(fn) end
+        G.rd.cal = (ok and type(t) == 'table') and t or false
+    end
+    return G.rd.cal or {}
+end
+
+-- which map of a zone covers a spot (h = height; nil = ignore height)
+function G.map_pick(zid, x, y, h)
+    local maps = G.map_cal()[zid]
+    if not maps then return nil end
+    local first
+    for mid, m in pairs(maps) do
+        local path = C.MAP_DIR .. zid .. '_' .. mid .. '.png'
+        G.rd.has = G.rd.has or {}
+        if G.rd.has[path] == nil then G.rd.has[path] = windower.file_exists(path) end
+        if G.rd.has[path] then
+            first = first or mid
+            for _, b in ipairs(m.boxes or {}) do
+                local x1, x2 = math.min(b[1], b[4]), math.max(b[1], b[4])
+                local h1, h2 = math.min(b[2], b[5]), math.max(b[2], b[5])
+                local y1, y2 = math.min(b[3], b[6]), math.max(b[3], b[6])
+                if x >= x1 and x <= x2 and y >= y1 and y <= y2 and (h == nil or (h >= h1 and h <= h2)) then
+                    return mid, m
+                end
+            end
+        end
+    end
+    if first then return first, maps[first] end
+end
+
+-- point your marker the way you're facing (32 pictures in icons/me/, 0 = east, turning clockwise)
+function G.rd_face(img)
+    local me = windower.ffxi.get_mob_by_target('me')
+    if not me or not me.facing then img:path(C.ICON_DIR .. 'me.png') return end
+    local a = me.facing
+    if settings.facing_flip then a = -a end
+    local i = math.floor((a % (2 * math.pi)) / (2 * math.pi) * 32 + 0.5) % 32
+    local path = string.format('%sme/me_%02d.png', C.ICON_DIR, i)
+    if G.rd.face_path ~= path then G.rd.face_path = path img:path(path) end
+end
+
+-- world spot -> pixel on a map shown S wide
+function G.map_px(m, x, y, S)
+    local k = 2 * S / 512
+    return (m[2] + m[1] * x) * k, (m[4] + m[3] * y) * k
+end
+
+C.RD_DIRS = {'N', 'NE', 'E', 'SE', 'S', 'SW', 'W', 'NW'}
+function G.rd_draw()
+    local r, t = G.rd, G.rd.target
+    if not r.bg then return end
+    if not t or not visible then G.rd_hide() return end
+    if G.rd_draw_map() then return end
+    r.map:hide()
+    r.bg:size(C.RD_SIZE, C.RD_SIZE) r.ring:size(C.RD_SIZE, C.RD_SIZE)
+    local x0, y0 = settings.radar.x, settings.radar.y
+    local S = C.RD_SIZE
+    G.rd_frame(x0, y0, S, t.label)
+    r.bg:pos(x0, y0) r.bg:show()
+    r.ring:pos(x0, y0) r.ring:show()
+    r.north:pos(x0 + S / 2 - 4, y0 + 2) r.north:show()
+    local cx, cy = x0 + S / 2, y0 + S / 2
+    G.rd_face(r.me)
+    r.me:pos(cx - 13, cy - 13) r.me:show()
+    local info = windower.ffxi.get_info()
+    local me = windower.ffxi.get_mob_by_target('me')
+    local here = info and info.zone == t.zid and not info.mog_house
+    if not here or not me or not t.x then
+        r.dot:hide()
+        local zname = (res.zones[t.zid] and res.zones[t.zid].en) or t.zone or '?'
+        r.info:text(here and 'In this zone (no exact spot known)' or ('Go to ' .. zname))
+        r.info:pos(x0, y0 + S + 6) r.info:show()
+        return
+    end
+    local dx, dy = t.x - me.x, t.y - me.y
+    local dist = math.sqrt(dx * dx + dy * dy)
+    local range = math.max(40, math.min(dist * 1.3, 300))       -- zoom so the spot fits
+    local scale = (S / 2 - 10) / range
+    local sx, sy = dx * scale, -dy * scale
+    local len = math.sqrt(sx * sx + sy * sy)
+    local edge = S / 2 - 10
+    if len > edge then sx, sy = sx * edge / len, sy * edge / len end
+    r.dot:pos(cx + sx - 11, cy + sy - 11) r.dot:show()
+    local ang = (math.deg(math.atan2(dx, dy)) + 360) % 360
+    local dir = C.RD_DIRS[math.floor((ang + 22.5) / 45) % 8 + 1]
+    if dist < 6 then
+        r.info:text("You're here")
+    else
+        r.info:text(string.format('%d yalms %s', math.floor(dist + 0.5), dir))
+    end
+    r.info:pos(x0, y0 + S + 6) r.info:show()
+end
+
+-- Find box with the real map picture. Returns false when there's no picture, so the plain radar shows.
+function G.rd_draw_map()
+    local r, t = G.rd, G.rd.target
+    -- "My map": follow whatever zone you're in, no pin
+    if t.me_only then
+        local inf = windower.ffxi.get_info()
+        if inf and inf.zone ~= t.zid then
+            t.zid = inf.zone
+            t.label = (res.zones[t.zid] and res.zones[t.zid].en) or 'My map'
+        end
+    end
+    if not t.zid then return false end
+    local info = windower.ffxi.get_info()
+    local me = windower.ffxi.get_mob_by_target('me')
+    local inside = info and info.mog_house       -- the Mog House has its own coordinates
+    local here = info and info.zone == t.zid and me and not inside
+    -- in the target's zone: the floor you're on; elsewhere: the target's floor
+    local mid, m
+    if here then mid, m = G.map_pick(t.zid, me.x, me.y, me.z)
+    else mid, m = G.map_pick(t.zid, t.x or 0, t.y or 0, nil) end
+    if not mid then return false end
+    local S = tonumber(settings.map_size) or 300
+    local x0, y0 = settings.radar.x, settings.radar.y
+    G.rd_frame(x0, y0, S, t.label)
+    r.bg:hide()
+    r.map:path(C.MAP_DIR .. t.zid .. '_' .. mid .. '.png')
+    r.map:size(S, S) r.map:pos(x0, y0) r.map:show()
+    r.ring:size(S, S) r.ring:pos(x0, y0) r.ring:show()
+    r.north:hide()
+    local function place(img, wx, wy, half)
+        local px, py = G.map_px(m, wx, wy, S)
+        px = math.max(0, math.min(S, px)) py = math.max(0, math.min(S, py))
+        img:pos(x0 + px - half, y0 + py - half) img:show()
+    end
+    -- the red pin pulses a little so it stands out on the map
+    r.dot:alpha(math.floor(180 + 75 * math.sin(os.clock() * 6)))
+    local zname = (res.zones[t.zid] and res.zones[t.zid].en) or t.zone or '?'
+    if t.me_only then
+        r.dot:hide()
+        if me and not inside then G.rd_face(r.me) place(r.me, me.x, me.y, 13) else r.me:hide() end
+        r.info:text((t.label or '') .. (inside and '  (in your Mog House)' or ''))
+        r.info:pos(x0, y0 + S + 6) r.info:show()
+        return true
+    end
+    if not t.x then
+        r.dot:hide()
+        if here then G.rd_face(r.me) place(r.me, me.x, me.y, 13) else r.me:hide() end
+        r.info:text(here and 'Somewhere in this zone (exact spot unknown)' or ('Go to ' .. zname .. ' (exact spot unknown)'))
+        r.info:pos(x0, y0 + S + 6) r.info:show()
+        return true
+    end
+    -- is the target on this floor?
+    local tmid = G.map_pick(t.zid, t.x, t.y, nil)
+    if here then
+        G.rd_face(r.me) place(r.me, me.x, me.y, 13)
+        if tmid == mid then place(r.dot, t.x, t.y, 11) else r.dot:hide() end
+        local dx, dy = t.x - me.x, t.y - me.y
+        local dist = math.sqrt(dx * dx + dy * dy)
+        local dir = C.RD_DIRS[math.floor(((math.deg(math.atan2(dx, dy)) + 360) % 360 + 22.5) / 45) % 8 + 1]
+        r.info:text(dist < 6 and "You're here" or
+            string.format('%d yalms %s%s', math.floor(dist + 0.5), dir, tmid ~= mid and '  (another floor or area)' or ''))
+    else
+        r.me:hide()
+        place(r.dot, t.x, t.y, 11)
+        if inside and info.zone == t.zid then
+            r.info:text('Step out of your Mog House to see where you are')
+        else
+            r.info:text('Go to ' .. zname)
+        end
+    end
+    r.info:pos(x0, y0 + S + 6) r.info:show()
+    return true
+end
+
 ---------------------------------------------------------------- show / hide
 local hide_zone, hide_cut = false, false   -- zoning, cutscene
 local ghost = nil                          -- label that follows the mouse while dragging
+
+---------------------------------------------------------------- window layers
+-- the window you open or click comes to the front
+LAYER.order = {'editor', 'options', 'items', 'char', 'mount', 'journal'}   -- last = front
+LAYER.objs = {}
+LAYER.wins = {
+    editor  = {create = create_editor,  show = editor_show,  draw = draw_editor,
+               is_open = function() return editor.open end, panel = function() return ed.panel end},
+    options = {create = create_options, show = options_show, draw = draw_options,
+               is_open = function() return opt.open end, panel = function() return opt.panel end},
+    items   = {create = G.inv_create,   show = G.inv_show,   draw = G.inv_draw,
+               is_open = function() return G.inv.open end, panel = function() return G.inv.panel end},
+    char    = {create = G.char_create,  show = G.char_show,  draw = G.char_draw,
+               is_open = function() return G.char.open end, panel = function() return G.char.panel end},
+    mount   = {create = G.mnt_create,   show = G.mnt_show,   draw = G.mnt_draw,
+               is_open = function() return G.mnt.open end, panel = function() return G.mnt.panel end},
+    journal = {create = G.jr_create,    show = G.jr_show,    draw = G.jr_draw,
+               is_open = function() return G.jr.open end, panel = function() return G.jr.panel end},
+}
+
+-- tooltip and drag label are remade last so they stay above every window
+function LAYER.make_tip()
+    if tip then tip:destroy() end
+    if ghost then ghost:destroy() end
+    tip = new_box('', 6)
+    tip:bg_color(C.col('bg'))
+    tip:bg_alpha(225)
+    tip:stroke_width(1)
+    tip:stroke_alpha(200)
+    ghost = new_box('', 3)
+    ghost:color(255, 220, 90)
+    LAYER.owner[tip], LAYER.owner[ghost] = 'top', 'top'
+end
+
+function LAYER.raise(name)
+    local w = LAYER.wins[name]
+    if not w or not w.is_open() then return end
+    if LAYER.order[#LAYER.order] == name then return end
+    for i, n in ipairs(LAYER.order) do if n == name then table.remove(LAYER.order, i) break end end
+    LAYER.order[#LAYER.order + 1] = name
+    for _, o in ipairs(LAYER.objs[name] or {}) do pcall(o.destroy, o) end
+    LAYER.capture = {}
+    w.create()
+    LAYER.objs[name], LAYER.capture = LAYER.capture, nil
+    for _, o in ipairs(LAYER.objs[name]) do LAYER.owner[o] = name end
+    w.show(true)
+    w.draw()
+    LAYER.make_tip()
+    LAYER.occlude()
+end
+
+-- each open window's box on screen (panel = 400x520, drawn 10px up-left of its spot)
+LAYER.pos = {editor = 'editor', options = 'options', items = 'items', char = 'charwin', mount = 'mountwin',
+             journal = 'journalwin'}
+function LAYER.occlude()
+    local ok, err = pcall(LAYER.occlude_now)
+    if not ok and not LAYER.warned then
+        LAYER.warned = true
+        msg('Window layering problem: ' .. tostring(err) .. ' (please send this line)')
+    end
+end
+
+function LAYER.occlude_now()
+    -- open windows, front first
+    local stack = {}
+    for i = #LAYER.order, 1, -1 do
+        local n = LAYER.order[i]
+        if LAYER.wins[n].is_open() and settings[LAYER.pos[n]] then
+            local p = settings[LAYER.pos[n]]
+            stack[#stack + 1] = {name = n, x1 = p.x - 10, y1 = p.y - 10, x2 = p.x + 390, y2 = p.y + 510}
+        end
+    end
+    for t in pairs(LAYER.all) do
+        local own = LAYER.owner[t]
+        local covered = false
+        if own ~= 'top' and #stack > 0 and (LAYER.want[t] or LAYER.cov[t] or LAYER.tvis(t)) then
+            local x, y = t:pos()
+            local w, h = t:extents()
+            if x and w then
+                for _, r in ipairs(stack) do
+                    if r.name == own then break end            -- only windows in front of its own
+                    if x < r.x2 and x + w > r.x1 and y < r.y2 and y + h > r.y1 then covered = true break end
+                end
+            end
+        end
+        if covered and not LAYER.cov[t] then
+            if LAYER.tvis(t) then LAYER.want[t] = true end
+            LAYER.cov[t] = true
+            LAYER.thide(t)
+        elseif not covered and LAYER.cov[t] then
+            LAYER.cov[t] = nil
+            if LAYER.want[t] then LAYER.tshow(t) end
+        end
+    end
+end
+
+-- the open window under the mouse that's in front, or nil
+function LAYER.hit_at(x, y)
+    for i = #LAYER.order, 1, -1 do
+        local w = LAYER.wins[LAYER.order[i]]
+        if w.is_open() then
+            local p = w.panel()
+            if p and p:hover(x, y) then return LAYER.order[i] end
+        end
+    end
+end
+function LAYER.ok(name) return LAYER.hit == nil or LAYER.hit == name end
 
 local function show(on)
     visible = on
@@ -3549,6 +4631,10 @@ local function show(on)
         if opt.open then options_open(false) end
         if G.inv.open then G.inv_open(false) end
         if G.char.open then G.char_open(false) end
+        if G.mnt.open then G.mnt_open(false) end
+        if G.jr.open then G.jr_open(false) end
+        if G.jr.trk.title then G.jr.trk.title:hide() G.jr.trk.body:hide() end
+        G.rd_hide()
     elseif cast.active then
         cast_show(true)
     end
@@ -3581,6 +4667,22 @@ local function swap(b1, i1, b2, i2)
 end
 
 local function update_tip(x, y)
+    -- hovering an action in the editor list
+    if editor.open and (not LAYER.hit_at or LAYER.hit_at(x, y) == 'editor') then
+        local idx = shown_list()
+        for row = 1, C.ROWS do
+            if ed.rows[row]:hover(x, y) or ed.icons[row]:hover(x, y) then
+                local e = editor.list[idx[editor.scroll + row] or -1]
+                local text = e and tooltip_text({cmd = e.cmd, label = e.label})
+                if text and text ~= '' then
+                    tip:text(text)
+                    tip:pos(x + 16, y - 20 - 16 * select(2, text:gsub('\n', '')))
+                    tip:show()
+                    return
+                end
+            end
+        end
+    end
     local r, i = slot_at(x, y)
     if r then
         local text = tooltip_text((bars[row_bar(r)] or {})[i])
@@ -3626,10 +4728,11 @@ windower.register_event('mouse', function(type, x, y, delta, blocked)
             G.inv.press = nil
             ghost:hide()
             swallow_up = false
+            if not ip.moved and ip.click then ip.click() end
             if ip.moved then
                 local hr, hi = slot_at(x, y)
                 if hr then
-                    local sl = G.inv_slot(ip.e)
+                    local sl = ip.slot or G.inv_slot(ip.e)
                     assign(row_bar(hr), hi, {label = sl.label, cmd = sl.cmd})
                     msg(ip.e.name .. ' -> row ' .. hr .. ' slot ' .. hi)
                 end
@@ -3651,6 +4754,18 @@ windower.register_event('mouse', function(type, x, y, delta, blocked)
             elseif drag.kind == 'editor' then
                 settings.editor.x, settings.editor.y = x - drag.dx, y - drag.dy
                 draw_editor()
+            elseif drag.kind == 'journal' then
+                settings.journalwin.x, settings.journalwin.y = x - drag.dx, y - drag.dy
+                G.jr_draw()
+            elseif drag.kind == 'radar' then
+                settings.radar.x, settings.radar.y = x - drag.dx, y - drag.dy
+                G.rd_draw()
+            elseif drag.kind == 'tracker' then
+                settings.tracker.x, settings.tracker.y = x - drag.dx, y - drag.dy
+                G.jr_trk_draw()
+            elseif drag.kind == 'mount' then
+                settings.mountwin.x, settings.mountwin.y = x - drag.dx, y - drag.dy
+                G.mnt_draw()
             elseif drag.kind == 'char' then
                 settings.charwin.x, settings.charwin.y = x - drag.dx, y - drag.dy
                 G.char_draw()
@@ -3680,10 +4795,12 @@ windower.register_event('mouse', function(type, x, y, delta, blocked)
                 settings.cast.x, settings.cast.y = x - drag.dx, y - drag.dy
                 cast_place()
             end
+            LAYER.occlude()   -- keep hidden text in step while a window moves
             return true
         elseif type == 2 then
             drag = nil
             config.save(settings)
+            LAYER.occlude()
             return true
         end
     end
@@ -3731,6 +4848,29 @@ windower.register_event('mouse', function(type, x, y, delta, blocked)
     if blocked then return end
     if type == 0 then update_tip(x, y) return end
 
+    -- which window is in front under the mouse; clicking one brings it forward
+    LAYER.hit = nil
+    if type == 1 or type == 4 or type == 10 then
+        LAYER.hit = LAYER.hit_at(x, y)
+        if LAYER.hit and type ~= 10 then LAYER.raise(LAYER.hit) end
+    end
+
+    -- Ctrl + mouse wheel over the Find map makes it bigger or smaller
+    if type == 10 and ctrl and not LAYER.hit and G.rd.target and G.rd.map and G.rd.map:visible() and G.rd.map:hover(x, y) then
+        local n = (tonumber(settings.map_size) or 300) + (delta > 0 and 40 or -40)
+        settings.map_size = math.max(200, math.min(900, n))
+        G.rd_draw()
+        if not G.rd.save_soon then
+            G.rd.save_soon = true
+            coroutine.schedule(function() G.rd.save_soon = nil config.save(settings) end, 1)
+        end
+        return true
+    end
+    if not LAYER.hit and G.rd.target and G.rd.title and not G.rd.sample and
+       ((type == 1 and G.rd.close:hover(x, y)) or (type == 4 and G.rd.title:hover(x, y))) then
+        G.rd_set(nil) swallow_up = true return true
+    end
+
     -- clicking outside the search box stops typing
     if typing and (type == 1 or type == 4) then
         local box = (typing == 'editor') and ed.search or (typing == 'items' and G.inv.search) or opt.search
@@ -3744,34 +4884,59 @@ windower.register_event('mouse', function(type, x, y, delta, blocked)
 
     -- drag the editor or options window by its title bar
     if type == 1 then
-        if G.char.open and G.char.title:hover(x, y) and not G.char.close:hover(x, y) then
+        if LAYER.ok('journal') and G.jr.open and G.jr.title:hover(x, y) and not G.jr.close:hover(x, y) then
+            drag = {kind = 'journal', dx = x - settings.journalwin.x, dy = y - settings.journalwin.y}
+            return true
+        end
+        if not LAYER.hit and G.rd.target and G.rd.title and G.rd.title:hover(x, y) then
+            drag = {kind = 'radar', dx = x - settings.radar.x, dy = y - settings.radar.y}
+            return true
+        end
+        if not LAYER.hit and settings.quest_tracker and G.jr.trk.title and G.jr.trk.title:visible()
+           and G.jr.trk.title:hover(x, y) and (not settings.locked or G.moving) then
+            drag = {kind = 'tracker', dx = x - settings.tracker.x, dy = y - settings.tracker.y}
+            return true
+        end
+        if LAYER.ok('mount') and G.mnt.open and G.mnt.title:hover(x, y) and not G.mnt.close:hover(x, y) then
+            drag = {kind = 'mount', dx = x - settings.mountwin.x, dy = y - settings.mountwin.y}
+            return true
+        end
+        if LAYER.ok('char') and G.char.open and G.char.title:hover(x, y) and not G.char.close:hover(x, y) then
             drag = {kind = 'char', dx = x - settings.charwin.x, dy = y - settings.charwin.y}
             return true
         end
-        if G.inv.open and G.inv.title:hover(x, y) and not G.inv.close:hover(x, y) then
+        if LAYER.ok('items') and G.inv.open and G.inv.title:hover(x, y) and not G.inv.close:hover(x, y) then
             drag = {kind = 'items', dx = x - settings.items.x, dy = y - settings.items.y}
             return true
         end
-        if opt.open and opt.title:hover(x, y) and not opt.close:hover(x, y) then
+        if LAYER.ok('options') and opt.open and opt.title:hover(x, y) and not opt.close:hover(x, y) then
             drag = {kind = 'options', dx = x - settings.options.x, dy = y - settings.options.y}
             return true
         end
-        if editor.open and ed.title:hover(x, y) and not ed.close:hover(x, y) then
+        if LAYER.ok('editor') and editor.open and ed.title:hover(x, y) and not ed.close:hover(x, y) then
             drag = {kind = 'editor', dx = x - settings.editor.x, dy = y - settings.editor.y}
             return true
         end
     end
 
     -- item search, then the options window, get first go at clicks inside them
-    if G.char_mouse(type, x, y, delta) then
+    if LAYER.ok('journal') and G.jr_mouse(type, x, y, delta) then
         if type == 1 or type == 4 then swallow_up = true end
         return true
     end
-    if G.inv_mouse(type, x, y, delta) then
+    if LAYER.ok('mount') and G.mnt_mouse(type, x, y, delta) then
+        if (type == 1 or type == 4) and not G.inv.press then swallow_up = true end
+        return true
+    end
+    if LAYER.ok('char') and G.char_mouse(type, x, y, delta) then
         if type == 1 or type == 4 then swallow_up = true end
         return true
     end
-    if options_mouse(type, x, y, delta) then
+    if LAYER.ok('items') and G.inv_mouse(type, x, y, delta) then
+        if type == 1 or type == 4 then swallow_up = true end
+        return true
+    end
+    if LAYER.ok('options') and options_mouse(type, x, y, delta) then
         if type == 1 or type == 4 then swallow_up = true end
         return true
     end
@@ -3938,6 +5103,10 @@ local function run_action(act)
         toggle_focus()
     elseif act.kind == 'focustarget' then
         target_focus()
+    elseif act.kind == 'journal' then
+        G.jr_open(not G.jr.open)
+    elseif act.kind == 'mounts' then
+        G.mnt_open(not G.mnt.open)
     elseif act.kind == 'char' then
         G.char_open(not G.char.open)
     elseif act.kind == 'items' then
@@ -4085,6 +5254,11 @@ C.HELP = {
     '//hy move  - show every box so you can drag it (again to finish)',
     '//hy items [name]  - item search: every bag, wardrobe and Mog House storage',
     '//hy char  - character window: gear, stats and job levels',
+    '//hy mount [random|off|name]  - mount guide, random mount, dismount',
+    '//hy journal  - story progress, quests in progress, tracked list',
+    '//hy find  - close the Find box',
+    '//hy map  - show your own zone map with you on it (again to close)',
+    '//hy track <text> | note <text> | done | clear  - your tracked list',
     '//hy mark 1-9 | clear | clearall | next  - kill-order marks on enemies',
     '//hy macrowait <sec>  - wait between actions in macros the editor builds',
     '//hy casttest  - show the cast bar so you can drag it | //hy castwidth <px>',
@@ -4109,6 +5283,7 @@ windower.register_event('addon command', function(cmd, ...)
         icon_cache, info_cache, icon_map = {}, {}, nil
         update_job_from_player()
         load_keys()
+        C.add_new_keys()
         load_trusts()
         load_bars(true) refresh()
         if editor.open then build_list() draw_editor() end
@@ -4119,6 +5294,65 @@ windower.register_event('addon command', function(cmd, ...)
         options_toggle()
     elseif cmd == 'focus' then
         toggle_focus()
+    elseif cmd == 'find' then
+        G.rd_set(nil)
+    elseif cmd == 'map' and args[1] and args[1]:lower() == 'flip' then
+        settings.facing_flip = not settings.facing_flip
+        config.save(settings)
+        msg('Map arrow turning ' .. (settings.facing_flip and 'flipped' or 'normal'))
+    elseif cmd == 'map' then
+        -- your own zone's map with you on it, like FFXIV's minimap
+        if G.rd.target and G.rd.target.me_only then G.rd_set(nil)
+        else
+            local inf = windower.ffxi.get_info()
+            local z = inf and inf.zone
+            G.rd.target = {me_only = true, zid = z, label = (z and res.zones[z] and res.zones[z].en) or 'My map'}
+            if not G.rd_draw_map() then msg('No map picture for this zone.') G.rd.target = nil G.rd_hide() end
+        end
+    elseif cmd == 'journal' or cmd == 'quests' then
+        G.jr_open(not G.jr.open)
+    elseif cmd == 'track' then
+        local sub = args[1] and args[1]:lower()
+        if sub == 'note' then
+            local i = G.jr.sel or #G.jr.tracked
+            local e = G.jr.tracked[i]
+            if not e then msg('Track something first.') return end
+            e.note = table.concat(args, ' ', 2)
+            msg('Note on ' .. e.name .. ': ' .. (e.note ~= '' and e.note or '(cleared)'))
+        elseif sub == 'clear' then
+            G.jr.tracked = {}
+            msg('Tracked list cleared.')
+        elseif sub == 'done' then
+            local kept = {}
+            for _, e in ipairs(G.jr.tracked) do if not G.jr_done_entry(e) then kept[#kept + 1] = e end end
+            G.jr.tracked = kept
+            msg('Removed finished quests.')
+        elseif #args > 0 then
+            G.jr.tracked[#G.jr.tracked + 1] = {name = table.concat(args, ' '), note = ''}
+            G.jr.sel = #G.jr.tracked
+            msg('Tracking: ' .. G.jr.tracked[#G.jr.tracked].name)
+        else
+            msg('//hy track <text> | note <text> | done | clear')
+            return
+        end
+        G.jr_save() G.jr_trk_draw() G.jr_draw()
+    elseif cmd == 'layers' then
+        local n, vis, cov = 0, 0, 0
+        for t in pairs(LAYER.all) do
+            n = n + 1
+            if LAYER.tvis(t) then vis = vis + 1 end
+            if LAYER.cov[t] then cov = cov + 1 end
+        end
+        local open = {}
+        for _, name in ipairs(LAYER.order) do if LAYER.wins[name].is_open() then open[#open + 1] = name end end
+        msg(string.format('Text boxes %d, showing %d, hidden under windows %d. Open (back to front): %s',
+            n, vis, cov, #open > 0 and table.concat(open, ', ') or 'none'))
+    elseif cmd == 'mount' or cmd == 'mounts' then
+        local a = table.concat(args, ' ')
+        if a == '' then G.mnt_open(not G.mnt.open)
+        elseif a:lower() == 'random' then G.mnt_build() G.mnt_ride(nil)
+        elseif a:lower() == 'off' then windower.send_command('input /dismount')
+        else windower.send_command('input ' .. G.mnt_cmd(a)) end
     elseif cmd == 'char' or cmd == 'character' then
         G.char_open(not G.char.open)
     elseif cmd == 'bags' then
@@ -4348,6 +5582,7 @@ end)
 
 -- hide while zoning (0x00B = leaving the zone) and during cutscenes (status 4)
 windower.register_event('incoming chunk', function(id, data)
+    if id == 0x056 then pcall(G.jr_packet, data) end
     if id == 0x061 then
         G.char_stats(data)
         if G.char.open then G.char_draw() end
@@ -4461,6 +5696,7 @@ local function loop()
     end
     cast_step(0.05)
     G.fly_step(0.05)
+    if G.rd.target then G.rd_draw() end
     G.fade_step(0.05)
     cycle.clock = cycle.clock + 0.05
     wall.t = wall.t + 0.05
@@ -4474,8 +5710,10 @@ local function loop()
         update_focus()
         if loop_n % 6 == 0 then update_enemies() end
         if loop_n % 10 == 0 then G.update_gauge() G.update_cd() end
+        LAYER.occlude()
         if G.inv.open and loop_n % 60 == 0 then G.inv_build() G.inv_draw() end
         if G.char.open and loop_n % 20 == 0 then G.char_draw() end
+        if loop_n % 20 == 0 then G.jr_trk_draw() end
     end
     coroutine.schedule(loop, 0.05)
 end
@@ -4489,21 +5727,18 @@ windower.register_event('load', function()
         config.save(settings)
     end
     create_boxes()
-    tip = new_box('', 6)
-    tip:bg_color(16, 28, 72)
-    tip:bg_alpha(225)
-    tip:stroke_width(1)
-    tip:stroke_alpha(200)
-    ghost = new_box('', 3)
-    ghost:color(255, 220, 90)
-    create_editor()
-    editor_show(false)
-    create_options()
-    options_show(false)
-    G.inv_create()
-    G.inv_show(false)
-    G.char_create()
-    G.char_show(false)
+    G.jr_trk_create()
+    G.rd_create()
+    G.jr_load()
+    for _, name in ipairs(LAYER.order) do
+        local w = LAYER.wins[name]
+        LAYER.capture = {}
+        w.create()
+        LAYER.objs[name], LAYER.capture = LAYER.capture, nil
+        for _, o in ipairs(LAYER.objs[name]) do LAYER.owner[o] = name end
+        w.show(false)
+    end
+    LAYER.make_tip()
     create_castbar()
     create_target()
     create_enemies()
@@ -4511,6 +5746,7 @@ windower.register_event('load', function()
     G.create()
     load_trusts()
     load_keys()
+    C.add_new_keys()
     update_job_from_player()
     load_bars()
     refresh()
@@ -4526,6 +5762,9 @@ windower.register_event('login', function()
         load_bars()
         refresh()
         apply_visible()
+        G.jr.story, G.jr.cur, G.jr.done = {}, {}, {}
+        G.jr_load()
+        G.jr_trk_draw()
     end, 3)
 end)
 

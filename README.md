@@ -1,4 +1,4 @@
-# Hydaelyn v3.2.1
+# Hydaelyn v3.14.0
 
 FFXIV-style hotbars, Tab targeting and combat UI for Windower 4. By Rain. (Formerly TabBar. `//tb` still works as a short command.)
 
@@ -23,7 +23,9 @@ Change any key in Options (O) > Keys, or in `data/keys.lua`.
 | U | Editor |
 | O | Options |
 | I | Item Search |
-| C | Character window (set it in Options > Keys > Character) |
+| C | Character window |
+| M | Mounts window |
+| J | Journal (story, quests, tracked) |
 | F / Shift+F | Set focus target / target your focus |
 | Scroll Lock | Hide or show everything Hydaelyn draws |
 
@@ -32,7 +34,7 @@ Letters only work while chat is closed. If you move with WASD, don't bind W A S 
 
 ## Hotbars
 - Up to 5 rows on screen, 10 bars per job. Each row shows one bar (its number is on the grip).
-- Click a button to use it. Hover it for MP, cast time, recast and targets.
+- Click a button to use it. Hover it for MP, cast time, recast, targets and which jobs can use it (`*` = your job). The editor list shows the same tooltip.
 - Drag a row by the `::` grip on its left.
 - Icons go dark with a timer while recasting, gray when you can't use them, red when out of range.
 - Gold glow: a self buff on the bar has worn off. Gold at 1000 TP for weapon skills, cyan when a WS would skillchain.
@@ -72,6 +74,30 @@ Bars switch when you change jobs. First file found wins:
 - FFXI doesn't let addons draw your 3D character, so there's no model preview.
 - `//hy char` also opens it. Drag the title to move it.
 
+## Mounts
+- `//hy mount` opens the mount guide: every mount you own.
+- Click a mount to ride it. Drag it onto a hotbar slot to keep it there.
+- **Random** picks one of your mounts. **Dismount** gets off. Drag either onto a hotbar slot to keep it there.
+- The editor's Basic tab has Mount Roulette and Dismount buttons. Give Mount Roulette its own picture with `icons/custom/Mount Roulette.png`.
+- Mount pictures: `icons/custom/<Mount>.png` (e.g. `Raptor.png`) shows on that mount's button and in the window. `tools\get_mount_icons.bat` downloads them from BG-Wiki (personal use only).
+- `//hy mount random`, `//hy mount off`, `//hy mount Raptor` work from chat or macros.
+
+## Journal (J)
+- **Story**: your current mission in each storyline (nation, Zilart, Promathia, Aht Urhgan, Goddess, the three add-ons, Adoulin, Rhapsodies), with where each one starts when it's known (`Starts at:`). That's where it begins, not your next step. Right-click a mission to track it; it shows `[done]` once the story moves on.
+- **Quests**: every quest you have in progress, grouped by area. Click an area name to fold it shut (`+`) or open it (`-`). Click one to see where it starts (`Starts at:`, not your next step); right-click to track it (`*` = tracked).
+- **Tracked**: your list. Right-click removes. `//hy track <text>` adds anything (a goal, a step), `//hy track note <text>` adds a note to the one you picked, `//hy track done` removes finished quests.
+- Tracked items also show on screen in a small **Tracking** box, like FFXIV's duty list. Drag its title to move it; Options > Extras > Quest tracker turns it off.
+- The game sends your mission and quest log when you log in or zone. If the Journal is empty, zone once.
+- **[Find]** on a `Starts at` line opens the Find box. With the map pack in `Hydaelyn\maps\`, it shows the zone's real map with you (blue) and the spot (red pin); in another zone it shows that zone's map and says where to go. Without a map for that zone it falls back to a small north-up radar: you in the middle, the spot in gold, with distance and direction. In another zone it says which zone to go to. Hold Ctrl and use the mouse wheel over the map to make it bigger or smaller (or Options > Extras > Find map size). Drag its title to move it; click its **X** (or `//hy find`) to close.
+- Names come from LandSandBoat's lists, so some lose their punctuation (e.g. "Kazhams Chieftainess").
+
+## Look
+Options > Extras > Look switches between **Dark (FFXIV)**, the default, and **Blue (FFXI)**. Hydaelyn reloads itself to apply it.
+
+## My map
+Your marker is a blue arrow that points the way you're facing (if it turns the wrong way, `//hy map flip`).
+`//hy map` (or a key: Options > Keys > My map) shows the map of the zone you're in with you on it, and follows you when you change zones. It uses the same box as Find. Run it again, or click X, to close.
+
 ## Target bar
 - Name colored like FFXIV: yellow unclaimed, red yours or your party's, purple someone else's.
 - HP, distance (green melee, yellow spells, red too far), who claimed it, who it's attacking.
@@ -89,6 +115,7 @@ Bars switch when you change jobs. First file found wins:
 - Everything hides while zoning and in cutscenes.
 
 ## Moving things
+Windows stack like FFXIV: the one you open or click comes to the front.
 `//hy move` (or Options > Extras > Move boxes) shows every box. Drag each by its title, name or `::` grip. Run it again to finish. The gold "Effects" tab moves the debuff and buff icons away from the target bar; right-click it to put them back.
 
 ## Options (O)
@@ -103,6 +130,7 @@ Bars switch when you change jobs. First file found wins:
 Order: your PNG in `icons/custom/` > FFXI's own icon > built-in icon.
 - `Cure IV.png` is for Cure IV only. `Cure.png` covers every tier.
 - `icons/custom/map.lua` matches other file names to actions.
+- `icons/custom/mount.png` (or `gear.png`, `ws.png`, `basic.png`...) replaces that built-in icon.
 - `//hy iconlist` writes `icons/custom/needed.txt` with every name your bars use.
 - FFXI icons need equipviewer installed (it doesn't need to be loaded).
 - Job emblems and status icons: put job icons in `icons/jobIcons/` (`rdm.png`, `whm.png`..., plus `bg.png` and `frame.png`) and status icons in `icons/buffIcons/` named by buff id (`33.png` = Haste). XivParty's `assets/jobIcons` and `assets/buffIcons` folders work as-is. Options > Extras > Job/status icon packs turns them off. Don't upload these to GitHub.
@@ -110,7 +138,7 @@ Order: your PNG in `icons/custom/` > FFXI's own icon > built-in icon.
 
 ## Commands
 - `//hy help` - list of commands
-- `//hy edit` / `//hy options` / `//hy items [name]` / `//hy char`
+- `//hy edit` / `//hy options` / `//hy items [name]` / `//hy char` / `//hy mount [random|off|name]`
 - `//hy find <text>` / `//hy ofind <text>` - search the editor / options
 - `//hy set <bar> <slot> <name>` / `//hy label <bar> <slot> <text>` / `//hy clear <bar> <slot>`
 - `//hy page <row> <bar>` / `//hy page up|down`

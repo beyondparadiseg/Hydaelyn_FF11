@@ -1,0 +1,17 @@
+# Personal setup (made in game)
+data/settings.xml
+data/keys.lua
+data/jobs/
+data/*/
+!data/bars.lua
+!data/trusts.lua
+
+# Square Enix icons: each player makes or downloads their own
+icons/custom/
+icons/ffxi/
+tools/ffxiv_icons/
+icons/jobIcons/
+icons/buffIcons/
+tools/mount_images/
+data/tracked_*.lua
+maps/
