@@ -1,6 +1,6 @@
 _addon.name = 'Hydaelyn'
 _addon.author = 'Rain'
-_addon.version = '3.17.1'
+_addon.version = '3.17.2'
 _addon.commands = {'hydaelyn', 'hy', 'tb'}
 
 -- FFXIV-style hotbars, Tab targeting and cast bar for Windower 4.
@@ -5152,7 +5152,7 @@ end
 
 ---------------------------------------------------------------- help (?) buttons
 -- Every window has a ? next to its X. Click it for a short guide beside the window.
-C.HELP = {
+C.WIN_HELP = {
     editor = {
         'Editor',
         'Pick a tab, then drag an action onto a hotbar slot.',
@@ -5233,7 +5233,7 @@ G.help = {btn = {}, open = nil}
 
 -- called while a window is being built, so its ? is rebuilt (and layered) with it
 function G.help_make(name)
-    if not C.HELP[name] then return end
+    if not C.WIN_HELP[name] then return end
     local b = ffxi_button(new_box(' ? ', 4))
     b:bold(true)
     b:hide()
@@ -5284,7 +5284,7 @@ function G.help_click(x, y)
                 box:hide()
             else
                 G.help.open = name
-                local L = C.HELP[name]
+                local L = C.WIN_HELP[name]
                 box:text(L[1] .. '\n' .. table.concat(L, '\n', 2))
                 G.help_place()
                 box:show()
