@@ -1,4 +1,4 @@
-# Hydaelyn v3.14.0
+# Hydaelyn v3.15.0
 
 FFXIV-style hotbars, Tab targeting and combat UI for Windower 4. By Rain. (Formerly TabBar. `//tb` still works as a short command.)
 
@@ -97,6 +97,22 @@ Options > Extras > Look switches between **Dark (FFXIV)**, the default, and **Bl
 ## My map
 Your marker is a blue arrow that points the way you're facing (if it turns the wrong way, `//hy map flip`).
 `//hy map` (or a key: Options > Keys > My map) shows the map of the zone you're in with you on it, and follows you when you change zones. It uses the same box as Find. Run it again, or click X, to close.
+
+## Experience bar
+A thin bar like FFXIV's: EXP to next level below 99; at 99 it shows Limit Points and Merits, or Capacity Points and Job Points, whichever you're earning. Drag its text to move it. Options > Extras > Experience bar turns it off. It fills in after you zone once.
+
+## Timers (`//hy timers`)
+- **Times**: Vana'diel time, day and moon, and countdowns to the daily reset (Japan midnight) and the weekly reset (Monday, Japan time: RoE weekly, Sparks and Accolade limits, Conquest tally).
+- **Alarms**: `//hy alarm 20:00 Check the AH` (your clock, every day), `//hy alarm in 10m Boat` (once), `//hy alarm vana 06:00 Shop opens` (Vana'diel time, every day). When one goes off you get a chime, a chat line and a big message. Right-click one in the list to delete it, or `//hy alarm clear`.
+
+## Currency (`//hy currency`)
+Gil and every point currency the game sends (Sparks, Accolades, Conquest Points, Bayld and more). Only ones you have show.
+
+## Emotes (`//hy emotes`)
+Click to emote with no chat text, right-click for the normal emote with text, or drag one onto a hotbar slot.
+
+## Pull countdown
+`//hy countdown 10` shows a big 10...1 then "Engage!" on your screen. Add `party` to also post it in party chat. You can give it a key in Options > Keys.
 
 ## Target bar
 - Name colored like FFXIV: yellow unclaimed, red yours or your party's, purple someone else's.

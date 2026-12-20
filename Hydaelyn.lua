@@ -1,6 +1,6 @@
 _addon.name = 'Hydaelyn'
 _addon.author = 'Rain'
-_addon.version = '3.14.0'
+_addon.version = '3.15.0'
 _addon.commands = {'hydaelyn', 'hy', 'tb'}
 
 -- FFXIV-style hotbars, Tab targeting and cast bar for Windower 4.
@@ -97,7 +97,11 @@ local defaults = {
     journalwin = {x = 640, y = 150}, -- journal (story, quests, tracked)
     tracker = {x = 1500, y = 300},   -- on-screen list of tracked quests
     quest_tracker = true,
-    theme   = 'dark',  -- 'dark' (FFXIV style) or 'blue' (FFXI style)
+    theme   = 'dark',
+    timerswin = {x = 560, y = 160}, currencywin = {x = 600, y = 160}, emoteswin = {x = 640, y = 160},
+    exp_bar = true,                   -- FFXIV-style experience bar
+    expbar  = {x = 760, y = 1040},
+    exp_w   = 400,  -- 'dark' (FFXIV style) or 'blue' (FFXI style)
     jr_closed = {},   -- quest areas folded shut in the Journal
     radar   = {x = 1500, y = 560},  -- Find radar for a quest or mission start
     map_size = 300,
@@ -540,6 +544,7 @@ local function icon_for(slot)
         end
         if not path and kind == 'basic' then
             if cmd:find('^/mount') or cmd:find('^/dismount') or cmd:find('^//hy mount') then kind = 'mount'
+            elseif cmd:find(' motion$') then kind = 'emote'
             elseif cmd:find('^//gs equip') or cmd:find('^/equipset') or cmd:find('^/lockstyle') then kind = 'gear' end
         end
         -- Mount Roulette can have its own picture: icons/custom/Mount Roulette.png
@@ -658,6 +663,10 @@ local function parse_action(v)
     if low == 'mounts' or low == 'mount' then return {kind = 'mounts'} end
     if low == 'journal' or low == 'quests' then return {kind = 'journal'} end
     if low == 'map' or low == 'my map' then return {kind = 'cmd', cmd = '//hy map'} end
+    if low == 'timers' then return {kind = 'cmd', cmd = '//hy timers'} end
+    if low == 'currency' then return {kind = 'cmd', cmd = '//hy currency'} end
+    if low == 'emotes' then return {kind = 'cmd', cmd = '//hy emotes'} end
+    if low == 'countdown' then return {kind = 'cmd', cmd = '//hy countdown 10'} end
     if s:sub(1, 1) == '/' then return {kind = 'cmd', cmd = s} end
     return nil
 end
@@ -2780,6 +2789,10 @@ for _, a in ipairs({
     {label = 'Mounts',          src = 'mounts'},
     {label = 'Journal',         src = 'journal'},
     {label = 'My map',          src = 'map'},
+    {label = 'Timers',          src = 'timers'},
+    {label = 'Currency',        src = 'currency'},
+    {label = 'Emotes',          src = 'emotes'},
+    {label = 'Pull countdown',  src = 'countdown'},
     {label = 'Mark target 1',   src = '//hy mark 1'},
     {label = 'Mark target 2',   src = '//hy mark 2'},
     {label = 'Mark target 3',   src = '//hy mark 3'},
@@ -2890,6 +2903,8 @@ local OPT_ITEMS = {
              if n > 900 then n = 240 end
              settings.map_size = n config.save(settings) G.rd_draw()
          end},
+        {label = 'Experience bar',       value = onoff('exp_bar'),
+         change = function() settings.exp_bar = not settings.exp_bar config.save(settings) G.xp_draw() end},
         {label = 'Quest tracker',        value = onoff('quest_tracker'),
          change = function() settings.quest_tracker = not settings.quest_tracker config.save(settings) G.jr_trk_draw() end},
         {label = 'Job gauge + SP ready', value = onoff('job_gauge'), change = flip('job_gauge')},
@@ -4490,13 +4505,486 @@ function G.rd_draw_map()
     return true
 end
 
+---------------------------------------------------------------- list windows (Timers, Currency, Emotes)
+-- One simple window type: title, optional tabs, a scrolling list of lines, two buttons and a hint.
+-- spec = {name, title, pos = settings key, rows, tabs, lines = function(win) -> {{text, ...}},
+--         click = function(win, line, right), hint = function(win) -> text}
+G.lw = {}
+
+function G.lw_new(spec)
+    local w = {spec = spec, open = false, tab = spec.tabs and spec.tabs[1], scroll = 0, rows = {}, tabs = {},
+               icons = {}, lines = {}}
+    G.lw[spec.name] = w
+    return w
+end
+
+function G.lw_create(w)
+    local sp = w.spec
+    w.panel = images.new({pos = {x = 0, y = 0}, size = {width = 400, height = 520},
+                          texture = {path = C.ICON_DIR .. C.PANEL, fit = false}, draggable = false})
+    w.title = ffxi_title(sp.title)
+    w.close = ffxi_button(new_box(' X ', 4))
+    w.close:bold(true)
+    for i, t in ipairs(sp.tabs or {}) do w.tabs[i] = ffxi_button(new_box(t, 4)) end
+    for i = 1, sp.rows do
+        w.rows[i] = ffxi_text(new_box('', 2))
+        if sp.icons then
+            w.icons[i] = images.new({pos = {x = 0, y = 0}, size = {width = 18, height = 18},
+                                     texture = {path = C.ICON_DIR .. 'empty.png', fit = false}, draggable = false})
+        end
+    end
+    w.up   = ffxi_button(new_box(' Up ', 4))
+    w.down = ffxi_button(new_box(' Down ', 4))
+    w.info = ffxi_text(new_box('', 4))
+end
+
+function G.lw_show(w, on)
+    local all = {w.panel, w.title, w.close, w.up, w.down, w.info}
+    for _, b in ipairs(w.tabs) do all[#all + 1] = b end
+    for _, b in ipairs(w.rows) do all[#all + 1] = b end
+    for _, b in ipairs(all) do if on then b:show() else b:hide() end end
+    if not on then for _, b in ipairs(w.icons) do b:hide() end end
+end
+
+function G.lw_draw(w)
+    if not w.open then return end
+    local sp = w.spec
+    local x, y = settings[sp.pos].x, settings[sp.pos].y
+    w.panel:pos(x - 10, y - 10)
+    w.title:pos(x - 4, y - 6)
+    w.close:pos(x + 352, y - 5)
+    local top = y + 30
+    if sp.tabs then
+        local cx = x
+        for i, t in ipairs(sp.tabs) do
+            w.tabs[i]:pos(cx, y + 30)
+            ffxi_tab(w.tabs[i], t == w.tab)
+            cx = cx + #t * 7 + 24
+        end
+        top = y + 62
+    end
+    w.lines = sp.lines(w) or {}
+    local max_scroll = math.max(0, #w.lines - sp.rows)
+    w.scroll = math.max(0, math.min(w.scroll, max_scroll))
+    local ix = sp.icons and 24 or 0
+    for r = 1, sp.rows do
+        local ln = w.lines[w.scroll + r]
+        local row = w.rows[r]
+        local ry = top + (r - 1) * 20
+        row:text(string.format('%-' .. (sp.icons and 43 or 46) .. 's', ln and ln.text:sub(1, sp.icons and 43 or 46) or ''))
+        row:pos(x + ix, ry)
+        if ln and ln.header then row:color(C.col('accent'))
+        elseif ln and ln.dim then row:color(150, 150, 160)
+        else row:color(235, 238, 248) end
+        if sp.icons then
+            if ln and ln.icon then w.icons[r]:path(ln.icon) w.icons[r]:pos(x, ry) w.icons[r]:show()
+            else w.icons[r]:hide() end
+        end
+    end
+    local by = top + sp.rows * 20 + 6
+    w.up:pos(x, by)
+    w.down:pos(x + 50, by)
+    w.info:text(sp.hint and sp.hint(w) or '')
+    w.info:pos(x, by + 26)
+end
+
+function G.lw_open(w, on)
+    w.open = on
+    if on then
+        if w.spec.on_open then w.spec.on_open(w) end
+        w.scroll = 0
+        G.lw_show(w, true)
+        G.lw_draw(w)
+        if LAYER.raise then LAYER.raise(w.spec.name) end
+    else
+        G.lw_show(w, false)
+    end
+end
+
+function G.lw_mouse(w, type, x, y, delta)
+    if not w.open then return false end
+    if type == 10 then
+        if w.panel:hover(x, y) then w.scroll = w.scroll + (delta > 0 and -3 or 3) G.lw_draw(w) return true end
+        return false
+    end
+    if type ~= 1 and type ~= 4 then return false end
+    local right = type == 4
+    if w.close:hover(x, y) then G.lw_open(w, false) return true end
+    for i, t in ipairs(w.spec.tabs or {}) do
+        if w.tabs[i]:hover(x, y) then w.tab, w.scroll = t, 0 G.lw_draw(w) return true end
+    end
+    if w.up:hover(x, y) then w.scroll = w.scroll - w.spec.rows G.lw_draw(w) return true end
+    if w.down:hover(x, y) then w.scroll = w.scroll + w.spec.rows G.lw_draw(w) return true end
+    for r = 1, w.spec.rows do
+        local ln = w.lines[w.scroll + r]
+        if ln and (w.rows[r]:hover(x, y) or (w.icons[r] and w.icons[r]:hover(x, y))) then
+            if w.spec.click then w.spec.click(w, ln, right, x, y) end
+            G.lw_draw(w)
+            return true
+        end
+    end
+    return w.panel:hover(x, y)
+end
+
+---------------------------------------------------------------- times
+-- Japan time is UTC+9 with no daylight saving. Daily reset = 00:00 JST; weekly = Monday 00:00 JST.
+function G.tm_next(weekday)
+    local now = os.time()
+    local jst = os.date('!*t', now + 9 * 3600)
+    local secs = jst.hour * 3600 + jst.min * 60 + jst.sec
+    local left = 86400 - secs
+    if weekday then
+        -- os.date wday: 1 = Sunday, 2 = Monday
+        local days = (weekday - jst.wday - 1) % 7
+        left = left + days * 86400
+    end
+    return left
+end
+
+function G.tm_fmt(sec)
+    sec = math.max(0, math.floor(sec))
+    local d = math.floor(sec / 86400)
+    local h = math.floor(sec % 86400 / 3600)
+    local m = math.floor(sec % 3600 / 60)
+    if d > 0 then return string.format('%dd %dh %02dm', d, h, m) end
+    if h > 0 then return string.format('%dh %02dm', h, m) end
+    return string.format('%dm %02ds', m, sec % 60)
+end
+
+-- Vana'diel: one game minute = 2.4 real seconds, one game day = 57.6 real minutes
+function G.vana()
+    local inf = windower.ffxi.get_info() or {}
+    local t = inf.time or 0
+    local day = inf.day and res.days[inf.day] and res.days[inf.day].en or '?'
+    local moon = inf.moon or 0
+    local phase = inf.moon_phase and res.moon_phases and res.moon_phases[inf.moon_phase]
+    return t, day, moon, phase and phase.en or ''
+end
+
+---------------------------------------------------------------- alarms
+-- alarms live in data/alarms.lua: {{kind = 'real'|'vana'|'once', at = 'HH:MM' or os.time, text}}
+function G.al_list()
+    if not G.alarms then
+        G.alarms = {}
+        local f = C.DATA .. 'alarms.lua'
+        if windower.file_exists(f) then
+            local fn = loadfile(f)
+            local ok, t = false, nil
+            if fn then ok, t = pcall(fn) end
+            if ok and type(t) == 'table' then G.alarms = t end
+        end
+    end
+    return G.alarms
+end
+
+function G.al_save()
+    local L = {'-- Hydaelyn alarms', 'return {'}
+    for _, e in ipairs(G.al_list()) do
+        L[#L + 1] = string.format('    {kind = %q, at = %s, text = %q, last = %s},', e.kind,
+            type(e.at) == 'number' and tostring(e.at) or string.format('%q', e.at), e.text or '',
+            e.last and (type(e.last) == 'number' and tostring(e.last) or string.format('%q', e.last)) or 'nil')
+    end
+    L[#L + 1] = '}'
+    local fh = io.open(C.DATA .. 'alarms.lua', 'w')
+    if fh then fh:write(table.concat(L, '\n') .. '\n') fh:close() end
+end
+
+function G.al_add(args)
+    local a = args[1] and args[1]:lower()
+    local list = G.al_list()
+    if a == 'clear' then G.alarms = {} G.al_save() msg('Alarms cleared.') return end
+    if a == 'in' and args[2] then
+        local n, u = args[2]:match('^(%d+)([smh]?)$')
+        if not n then msg('Use: //hy alarm in 10m <text>') return end
+        local mult = (u == 's') and 1 or (u == 'h') and 3600 or 60
+        local text = table.concat(args, ' ', 3)
+        list[#list + 1] = {kind = 'once', at = os.time() + tonumber(n) * mult, text = text ~= '' and text or 'Alarm'}
+    elseif a == 'vana' and args[2] and args[2]:match('^%d+:%d+$') then
+        local text = table.concat(args, ' ', 3)
+        list[#list + 1] = {kind = 'vana', at = args[2], text = text ~= '' and text or 'Alarm'}
+    elseif a and a:match('^%d+:%d+$') then
+        local text = table.concat(args, ' ', 2)
+        list[#list + 1] = {kind = 'real', at = a, text = text ~= '' and text or 'Alarm'}
+    else
+        msg('//hy alarm 20:00 <text>  |  in 10m <text>  |  vana 06:00 <text>  |  clear')
+        return
+    end
+    G.al_save()
+    msg('Alarm set: ' .. list[#list].text)
+    if G.lw.timers and G.lw.timers.open then G.lw_draw(G.lw.timers) end
+end
+
+function G.al_desc(e)
+    if e.kind == 'once' then return 'in ' .. G.tm_fmt(e.at - os.time()) end
+    if e.kind == 'vana' then return "Vana'diel " .. e.at .. ' daily' end
+    return e.at .. ' every day'
+end
+
+-- big centered message (alarms and the pull countdown share it)
+function G.big(text, secs, r, g, b)
+    if not G.bigbox then
+        G.bigbox = new_box('', 10)
+        G.bigbox:size(28) G.bigbox:bold(true) G.bigbox:bg_alpha(0)
+        G.bigbox:stroke_width(3) G.bigbox:stroke_alpha(255)
+    end
+    G.bigbox:text(text)
+    G.bigbox:color(r or 255, g or 230, b or 150)
+    local w = #text * 16
+    G.bigbox:pos(G.screen.w / 2 - w / 2, G.screen.h * 0.28)
+    G.bigbox:show()
+    G.big_until = os.clock() + (secs or 4)
+end
+
+function G.al_tick()
+    local list = G.al_list()
+    if #list == 0 then return end
+    local now = os.time()
+    local hm = os.date('%H:%M', now)
+    local vt = G.vana()
+    local vhm = string.format('%02d:%02d', math.floor(vt / 60), vt % 60)
+    local keep, changed = {}, false
+    for _, e in ipairs(list) do
+        local fire = false
+        if e.kind == 'once' then
+            fire = now >= e.at
+        elseif e.kind == 'real' then
+            fire = (hm == e.at and e.last ~= os.date('%Y%m%d', now))
+            if fire then e.last = os.date('%Y%m%d', now) changed = true end
+        elseif e.kind == 'vana' then
+            fire = (vhm == e.at and (not e.last or now - e.last > 120))
+            if fire then e.last = now changed = true end
+        end
+        if fire then
+            msg('Alarm: ' .. e.text)
+            G.big('Alarm: ' .. e.text, 6, 255, 210, 120)
+            if windower.play_sound and windower.file_exists(C.ICON_DIR .. 'alarm.wav') then
+                windower.play_sound(C.ICON_DIR .. 'alarm.wav')
+            end
+        end
+        if not (fire and e.kind == 'once') then keep[#keep + 1] = e else changed = true end
+    end
+    if changed then G.alarms = keep G.al_save() end
+end
+
+---------------------------------------------------------------- Timers window
+G.lw_new({
+    name = 'timers', title = 'Timers', pos = 'timerswin', rows = 18, tabs = {'Times', 'Alarms'},
+    lines = function(w)
+        local L = {}
+        if w.tab == 'Times' then
+            local vt, day, moon, phase = G.vana()
+            L[#L + 1] = {text = "Vana'diel", header = true}
+            L[#L + 1] = {text = string.format('  %02d:%02d  %s', math.floor(vt / 60), vt % 60, day)}
+            L[#L + 1] = {text = string.format('  Moon %d%%  %s', moon, phase)}
+            L[#L + 1] = {text = string.format('  Next day in %s', G.tm_fmt((1440 - vt) * 2.4))}
+            L[#L + 1] = {text = 'Resets', header = true}
+            L[#L + 1] = {text = '  Daily (Japan midnight)   ' .. G.tm_fmt(G.tm_next())}
+            L[#L + 1] = {text = '  Weekly (Monday, Japan)   ' .. G.tm_fmt(G.tm_next(2))}
+            L[#L + 1] = {text = '    RoE weekly, Sparks and Accolade', dim = true}
+            L[#L + 1] = {text = '    limits, Conquest tally', dim = true}
+            L[#L + 1] = {text = 'Your time', header = true}
+            L[#L + 1] = {text = '  ' .. os.date('%A %H:%M')}
+        else
+            local list = G.al_list()
+            for i, e in ipairs(list) do
+                L[#L + 1] = {text = e.text, ai = i}
+                L[#L + 1] = {text = '    ' .. G.al_desc(e), ai = i, dim = true}
+            end
+            if #list == 0 then
+                L[#L + 1] = {text = 'No alarms.', dim = true}
+                L[#L + 1] = {text = '//hy alarm 20:00 Check the AH', dim = true}
+                L[#L + 1] = {text = '//hy alarm in 10m Boat leaves', dim = true}
+                L[#L + 1] = {text = '//hy alarm vana 06:00 Shop opens', dim = true}
+            end
+        end
+        return L
+    end,
+    click = function(w, ln, right)
+        if ln.ai and right then table.remove(G.al_list(), ln.ai) G.al_save() end
+    end,
+    hint = function(w)
+        return w.tab == 'Alarms' and 'Right-click an alarm to delete it.\n//hy alarm ... adds one.'
+            or 'Resets are in Japan time (UTC+9).'
+    end,
+})
+
+---------------------------------------------------------------- Currency window
+G.cur = {data = {}}
+function G.cur_packet(id, data)
+    local ok, p = pcall(packets.parse, 'incoming', data)
+    if not ok or not p then return end
+    for k, v in pairs(p) do
+        if type(k) == 'string' and type(v) == 'number' and not k:find('^_') and k ~= 'Daily Tally' then
+            G.cur.data[k] = v
+        end
+    end
+    if G.lw.currency and G.lw.currency.open then G.lw_draw(G.lw.currency) end
+end
+
+G.lw_new({
+    name = 'currency', title = 'Currency', pos = 'currencywin', rows = 20,
+    on_open = function()
+        -- same requests the game sends when you open its Currencies menu
+        pcall(function() packets.inject(packets.new('outgoing', 0x10F, {})) end)
+        pcall(function() packets.inject(packets.new('outgoing', 0x115, {})) end)
+    end,
+    lines = function(w)
+        local L = {}
+        local items = windower.ffxi.get_items() or {}
+        L[#L + 1] = {text = string.format('%-30s %13s', 'Gil', tostring(items.gil or '?'))}
+        local names = {}
+        for k, v in pairs(G.cur.data) do if v > 0 then names[#names + 1] = k end end
+        table.sort(names)
+        for _, k in ipairs(names) do
+            L[#L + 1] = {text = string.format('%-30s %13s', k:sub(1, 30), tostring(G.cur.data[k]))}
+        end
+        if #names == 0 then L[#L + 1] = {text = 'Waiting for the game to send your points...', dim = true} end
+        return L
+    end,
+    hint = function() return 'Only currencies you have show here.' end,
+})
+
+---------------------------------------------------------------- Emotes window
+C.EMOTES = {'amazed', 'angry', 'blush', 'bow', 'cheer', 'clap', 'comfort', 'cry', 'dance', 'dance1', 'dance2',
+            'dance3', 'dance4', 'doubt', 'doze', 'farewell', 'fume', 'goodbye', 'grin', 'hurray', 'jump', 'joy',
+            'kneel', 'laugh', 'muted', 'no', 'nod', 'panic', 'point', 'poke', 'praise', 'psych', 'salute',
+            'shocked', 'sigh', 'sit', 'sitchair', 'slap', 'smile', 'stagger', 'stare', 'sulk', 'surprised',
+            'think', 'toss', 'upset', 'wave', 'welcome', 'yes'}
+G.lw_new({
+    name = 'emotes', title = 'Emotes', pos = 'emoteswin', rows = 18, icons = true,
+    lines = function(w)
+        local L = {}
+        local icon = windower.file_exists(C.ICON_DIR .. 'custom/emote.png') and (C.ICON_DIR .. 'custom/emote.png')
+                     or (C.ICON_DIR .. 'emote.png')
+        for _, e in ipairs(C.EMOTES) do
+            L[#L + 1] = {text = e:sub(1, 1):upper() .. e:sub(2), cmd = '/' .. e .. ' motion', icon = icon}
+        end
+        return L
+    end,
+    click = function(w, ln, right, x, y)
+        if not ln.cmd then return end
+        if right then
+            windower.send_command('input ' .. ln.cmd:gsub(' motion$', ''))   -- right-click: with the chat text
+        else
+            -- press: drag to a hotbar, or a plain click does the emote (on release)
+            G.inv.press = {e = {name = ln.text}, x = x, y = y, moved = false,
+                           slot = {label = ln.text:sub(1, 8), cmd = ln.cmd},
+                           click = function() windower.send_command('input ' .. ln.cmd) end}
+        end
+    end,
+    hint = function() return 'Click: emote (no chat text). Right-click: with\ntext. Drag one onto a hotbar slot.' end,
+})
+
+---------------------------------------------------------------- pull countdown
+function G.count_start(n, party)
+    n = math.max(3, math.min(30, tonumber(n) or 10))
+    G.count = {left = n, next = os.clock()}
+    if party then windower.send_command('input /p Pull in ' .. n .. ' seconds!') end
+    G.count.party = party
+end
+
+function G.count_tick()
+    local c = G.count
+    if not c or os.clock() < c.next then return end
+    if c.left > 0 then
+        G.big(tostring(c.left), 1.1, 255, 255, 255)
+        c.left = c.left - 1
+        c.next = c.next + 1
+    else
+        G.big('Engage!', 2, 255, 120, 90)
+        if c.party then windower.send_command('input /p Engage!') end
+        G.count = nil
+    end
+end
+
+---------------------------------------------------------------- experience bar (like FFXIV's, along the bottom)
+G.xp = {exp = nil, need = nil, lp = nil, merits = nil, maxm = nil, cp = nil, jp = nil, lpmode = false}
+
+function G.xp_packet(id, data)
+    if id == 0x061 then
+        local ok, p = pcall(packets.parse, 'incoming', data)
+        if ok and p then G.xp.exp, G.xp.need = p['Current EXP'], p['Required EXP'] end
+    elseif id == 0x063 then
+        local kind = data:byte(5)
+        if kind == 0x02 and #data >= 13 then
+            G.xp.lp = data:unpack('H', 9)
+            local bits = data:unpack('H', 11)
+            G.xp.merits = bit.band(bits, 0x7F)
+            G.xp.lpmode = bit.band(bits, 0x8000) ~= 0
+            G.xp.maxm = data:byte(13)
+        elseif kind == 0x05 then
+            local p = windower.ffxi.get_player()
+            local j = p and p.main_job_id
+            local pos = j and (0x0C + j * 6 + 1)
+            if pos and #data >= pos + 5 then
+                G.xp.cp, G.xp.jp = data:unpack('H', pos), data:unpack('H', pos + 2)
+            end
+        end
+    elseif id == 0x02D then
+        -- "gains X experience / limit / capacity points"
+        local ok, p = pcall(packets.parse, 'incoming', data)
+        local me = windower.ffxi.get_player()
+        if ok and p and me and p['Player'] == me.id then
+            local m, n = p['Message'], p['Param 1'] or 0
+            if (m == 8 or m == 105) and G.xp.exp then G.xp.exp = G.xp.exp + n
+            elseif (m == 371 or m == 372) and G.xp.lp then G.xp.lp = G.xp.lp + n
+            elseif (m == 718 or m == 735) and G.xp.cp then G.xp.cp = G.xp.cp + n end
+        end
+    end
+    G.xp_draw()
+end
+
+function G.xp_create()
+    local x = G.xp
+    x.bg = images.new({pos = {x = 0, y = 0}, size = {width = 400, height = 8},
+                       texture = {path = C.ICON_DIR .. 'white.png', fit = false}, draggable = false})
+    x.bg:color(12, 12, 14) x.bg:alpha(220)
+    x.fill = images.new({pos = {x = 0, y = 0}, size = {width = 1, height = 6},
+                         texture = {path = C.ICON_DIR .. 'white.png', fit = false}, draggable = false})
+    x.fill:color(110, 190, 255)
+    x.text = new_box('', 0)
+    x.text:bg_alpha(0) x.text:size(9) x.text:stroke_width(2) x.text:stroke_alpha(255)
+end
+
+function G.xp_draw()
+    local x = G.xp
+    if not x.bg then return end
+    local p = windower.ffxi.get_player()
+    if not visible or not settings.exp_bar or not p then x.bg:hide() x.fill:hide() x.text:hide() return end
+    local cur, need, label, r, g, b
+    if (p.main_job_level or 0) < 99 then
+        cur, need, label = x.exp, x.need, 'EXP'
+        r, g, b = 110, 190, 255
+    elseif x.lpmode or not x.cp then
+        cur, need = x.lp, 10000
+        label = 'Merits ' .. (x.merits or '?') .. '/' .. (x.maxm or '?') .. '  LP'
+        r, g, b = 240, 200, 90
+    else
+        cur, need = x.cp, 30000
+        label = 'Job Points ' .. (x.jp or '?') .. '  CP'
+        r, g, b = 160, 230, 140
+    end
+    local W = tonumber(settings.exp_w) or 400
+    local px, py = settings.expbar.x, settings.expbar.y
+    x.bg:size(W, 8) x.bg:pos(px, py) x.bg:show()
+    if cur and need and need > 0 then
+        x.fill:size(math.max(1, math.floor((W - 2) * math.min(1, cur / need))), 6)
+        x.fill:color(r, g, b) x.fill:pos(px + 1, py + 1) x.fill:show()
+        x.text:text(string.format('Lv%d %s  %s / %s', p.main_job_level or 0, label, cur, need))
+    else
+        x.fill:hide()
+        x.text:text(string.format('Lv%d %s  (zone once to load)', p.main_job_level or 0, label))
+    end
+    x.text:pos(px, py - 14) x.text:show()
+end
+
 ---------------------------------------------------------------- show / hide
 local hide_zone, hide_cut = false, false   -- zoning, cutscene
 local ghost = nil                          -- label that follows the mouse while dragging
 
 ---------------------------------------------------------------- window layers
 -- the window you open or click comes to the front
-LAYER.order = {'editor', 'options', 'items', 'char', 'mount', 'journal'}   -- last = front
+LAYER.order = {'editor', 'options', 'items', 'char', 'mount', 'journal', 'timers', 'currency', 'emotes'}   -- last = front
 LAYER.objs = {}
 LAYER.wins = {
     editor  = {create = create_editor,  show = editor_show,  draw = draw_editor,
@@ -4512,6 +5000,12 @@ LAYER.wins = {
     journal = {create = G.jr_create,    show = G.jr_show,    draw = G.jr_draw,
                is_open = function() return G.jr.open end, panel = function() return G.jr.panel end},
 }
+for _, n in ipairs({'timers', 'currency', 'emotes'}) do
+    local w = G.lw[n]
+    LAYER.wins[n] = {create = function() G.lw_create(w) end, show = function(on) G.lw_show(w, on) end,
+                     draw = function() G.lw_draw(w) end, is_open = function() return w.open end,
+                     panel = function() return w.panel end}
+end
 
 -- tooltip and drag label are remade last so they stay above every window
 function LAYER.make_tip()
@@ -4546,7 +5040,7 @@ end
 
 -- each open window's box on screen (panel = 400x520, drawn 10px up-left of its spot)
 LAYER.pos = {editor = 'editor', options = 'options', items = 'items', char = 'charwin', mount = 'mountwin',
-             journal = 'journalwin'}
+             journal = 'journalwin', timers = 'timerswin', currency = 'currencywin', emotes = 'emoteswin'}
 function LAYER.occlude()
     local ok, err = pcall(LAYER.occlude_now)
     if not ok and not LAYER.warned then
@@ -4633,6 +5127,9 @@ local function show(on)
         if G.char.open then G.char_open(false) end
         if G.mnt.open then G.mnt_open(false) end
         if G.jr.open then G.jr_open(false) end
+        for _, w in pairs(G.lw) do if w.open then G.lw_open(w, false) end end
+        if G.xp.bg then G.xp.bg:hide() G.xp.fill:hide() G.xp.text:hide() end
+        if G.bigbox then G.bigbox:hide() end
         if G.jr.trk.title then G.jr.trk.title:hide() G.jr.trk.body:hide() end
         G.rd_hide()
     elseif cast.active then
@@ -4754,6 +5251,13 @@ windower.register_event('mouse', function(type, x, y, delta, blocked)
             elseif drag.kind == 'editor' then
                 settings.editor.x, settings.editor.y = x - drag.dx, y - drag.dy
                 draw_editor()
+            elseif drag.kind == 'lw' then
+                local key = drag.win.spec.pos
+                settings[key].x, settings[key].y = x - drag.dx, y - drag.dy
+                G.lw_draw(drag.win)
+            elseif drag.kind == 'xp' then
+                settings.expbar.x, settings.expbar.y = x - drag.dx, y - drag.dy
+                G.xp_draw()
             elseif drag.kind == 'journal' then
                 settings.journalwin.x, settings.journalwin.y = x - drag.dx, y - drag.dy
                 G.jr_draw()
@@ -4884,6 +5388,16 @@ windower.register_event('mouse', function(type, x, y, delta, blocked)
 
     -- drag the editor or options window by its title bar
     if type == 1 then
+        for n, w in pairs(G.lw) do
+            if LAYER.ok(n) and w.open and w.title:hover(x, y) and not w.close:hover(x, y) then
+                drag = {kind = 'lw', win = w, dx = x - settings[w.spec.pos].x, dy = y - settings[w.spec.pos].y}
+                return true
+            end
+        end
+        if settings.exp_bar and G.xp.text and G.xp.text:visible() and G.xp.text:hover(x, y) and (not settings.locked or G.moving) then
+            drag = {kind = 'xp', dx = x - settings.expbar.x, dy = y - settings.expbar.y}
+            return true
+        end
         if LAYER.ok('journal') and G.jr.open and G.jr.title:hover(x, y) and not G.jr.close:hover(x, y) then
             drag = {kind = 'journal', dx = x - settings.journalwin.x, dy = y - settings.journalwin.y}
             return true
@@ -4920,6 +5434,12 @@ windower.register_event('mouse', function(type, x, y, delta, blocked)
     end
 
     -- item search, then the options window, get first go at clicks inside them
+    for n, w in pairs(G.lw) do
+        if LAYER.ok(n) and G.lw_mouse(w, type, x, y, delta) then
+            if (type == 1 or type == 4) and not G.inv.press then swallow_up = true end
+            return true
+        end
+    end
     if LAYER.ok('journal') and G.jr_mouse(type, x, y, delta) then
         if type == 1 or type == 4 then swallow_up = true end
         return true
@@ -5257,6 +5777,9 @@ C.HELP = {
     '//hy mount [random|off|name]  - mount guide, random mount, dismount',
     '//hy journal  - story progress, quests in progress, tracked list',
     '//hy find  - close the Find box',
+    '//hy timers | currency | emotes  - open those windows',
+    '//hy alarm 20:00 <text> | in 10m <text> | vana 06:00 <text> | clear',
+    '//hy countdown [10] [party]  - pull countdown on screen (party: also in party chat)',
     '//hy map  - show your own zone map with you on it (again to close)',
     '//hy track <text> | note <text> | done | clear  - your tracked list',
     '//hy mark 1-9 | clear | clearall | next  - kill-order marks on enemies',
@@ -5296,6 +5819,17 @@ windower.register_event('addon command', function(cmd, ...)
         toggle_focus()
     elseif cmd == 'find' then
         G.rd_set(nil)
+    elseif cmd == 'timers' or cmd == 'currency' or cmd == 'emotes' then
+        local w = G.lw[cmd]
+        G.lw_open(w, not w.open)
+    elseif cmd == 'alarm' then
+        G.al_add(args)
+    elseif cmd == 'countdown' or cmd == 'cd' then
+        local party = false
+        for _, a in ipairs(args) do if a:lower() == 'party' or a:lower() == 'p' then party = true end end
+        G.count_start(tonumber(args[1]) or 10, party)
+    elseif cmd == 'expbar' then
+        settings.exp_bar = not settings.exp_bar config.save(settings) G.xp_draw()
     elseif cmd == 'map' and args[1] and args[1]:lower() == 'flip' then
         settings.facing_flip = not settings.facing_flip
         config.save(settings)
@@ -5583,6 +6117,8 @@ end)
 -- hide while zoning (0x00B = leaving the zone) and during cutscenes (status 4)
 windower.register_event('incoming chunk', function(id, data)
     if id == 0x056 then pcall(G.jr_packet, data) end
+    if id == 0x061 or id == 0x063 or id == 0x02D then pcall(G.xp_packet, id, data) end
+    if id == 0x113 or id == 0x118 then pcall(G.cur_packet, id, data) end
     if id == 0x061 then
         G.char_stats(data)
         if G.char.open then G.char_draw() end
@@ -5696,6 +6232,8 @@ local function loop()
     end
     cast_step(0.05)
     G.fly_step(0.05)
+    if G.count then G.count_tick() end
+    if G.bigbox and G.big_until and os.clock() > G.big_until then G.bigbox:hide() G.big_until = nil end
     if G.rd.target then G.rd_draw() end
     G.fade_step(0.05)
     cycle.clock = cycle.clock + 0.05
@@ -5713,7 +6251,12 @@ local function loop()
         LAYER.occlude()
         if G.inv.open and loop_n % 60 == 0 then G.inv_build() G.inv_draw() end
         if G.char.open and loop_n % 20 == 0 then G.char_draw() end
-        if loop_n % 20 == 0 then G.jr_trk_draw() end
+        if loop_n % 20 == 0 then
+            G.jr_trk_draw()
+            pcall(G.al_tick)
+            if G.lw.timers.open then G.lw_draw(G.lw.timers) end
+            G.xp_draw()
+        end
     end
     coroutine.schedule(loop, 0.05)
 end
@@ -5729,6 +6272,7 @@ windower.register_event('load', function()
     create_boxes()
     G.jr_trk_create()
     G.rd_create()
+    G.xp_create()
     G.jr_load()
     for _, name in ipairs(LAYER.order) do
         local w = LAYER.wins[name]
