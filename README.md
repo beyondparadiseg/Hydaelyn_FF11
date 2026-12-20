@@ -1,4 +1,4 @@
-# Hydaelyn v3.17.0
+# Hydaelyn v3.17.1
 
 FFXIV-style hotbars, Tab targeting and combat UI for Windower 4. By Rain. (Formerly TabBar. `//tb` still works as a short command.)
 
@@ -34,7 +34,7 @@ Change any key in Options (O) > Keys, or in `data/keys.lua`.
 | Scroll Lock | Hide or show everything Hydaelyn draws |
 
 New keys are only added if that key is free. Unbound actions you can give a key in Options > Keys: Pull countdown, Mark target 1-3, Clear target mark, Target next mark.
-Letters only work while chat is closed. If you move with WASD, don't bind W A S D.
+Ctrl and Alt no longer open FFXI's own macro bar (turn this off in Options > Extras > Hide FFXI macro bar). Letters only work while chat is closed. If you move with WASD, don't bind W A S D.
 
 ## Hotbars
 - Up to 5 rows on screen, 10 bars per job. Each row shows one bar (its number is on the grip).
