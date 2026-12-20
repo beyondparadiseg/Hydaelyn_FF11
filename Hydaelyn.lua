@@ -1,6 +1,6 @@
 _addon.name = 'Hydaelyn'
 _addon.author = 'Rain'
-_addon.version = '3.16.0'
+_addon.version = '3.16.3'
 _addon.commands = {'hydaelyn', 'hy', 'tb'}
 
 -- FFXIV-style hotbars, Tab targeting and cast bar for Windower 4.
@@ -4936,14 +4936,21 @@ end
 
 function G.xp_create()
     local x = G.xp
-    x.bg = images.new({pos = {x = 0, y = 0}, size = {width = 400, height = 8},
+    -- thin FFXIV-style bar: dark track, warm fill, text underneath
+    x.bg = images.new({pos = {x = 0, y = 0}, size = {width = 400, height = 6},
                        texture = {path = C.ICON_DIR .. 'white.png', fit = false}, draggable = false})
-    x.bg:color(12, 12, 14) x.bg:alpha(220)
-    x.fill = images.new({pos = {x = 0, y = 0}, size = {width = 1, height = 6},
-                         texture = {path = C.ICON_DIR .. 'white.png', fit = false}, draggable = false})
-    x.fill:color(110, 190, 255)
+    x.bg:color(14, 14, 16) x.bg:alpha(210)
+    x.fill = images.new({pos = {x = 0, y = 0}, size = {width = 1, height = 4},
+                         texture = {path = C.ICON_DIR .. 'xp_fill.png', fit = false}, draggable = false})
     x.text = new_box('', 0)
-    x.text:bg_alpha(0) x.text:size(9) x.text:stroke_width(2) x.text:stroke_alpha(255)
+    x.text:bg_alpha(0) x.text:size(10) x.text:stroke_width(2) x.text:stroke_alpha(230)
+end
+
+-- 1114000 -> "1,114,000"
+function G.commas(n)
+    local s = tostring(math.floor(n or 0))
+    local out = s:reverse():gsub('(%d%d%d)', '%1,'):reverse()
+    return (out:gsub('^,', ''))
 end
 
 function G.xp_draw()
@@ -4951,31 +4958,34 @@ function G.xp_draw()
     if not x.bg then return end
     local p = windower.ffxi.get_player()
     if not visible or not settings.exp_bar or not p then x.bg:hide() x.fill:hide() x.text:hide() return end
-    local cur, need, label, r, g, b
-    if (p.main_job_level or 0) < 99 then
-        cur, need, label = x.exp, x.need, 'EXP'
-        r, g, b = 110, 190, 255
+    local cur, need, label, fill, extra
+    local lv = p.main_job_level or 0
+    if lv < 99 then
+        cur, need, label, fill = x.exp, x.need, 'EXP', 'xp_fill.png'
     elseif x.lpmode or not x.cp then
-        cur, need = x.lp, 10000
-        label = 'Merits ' .. (x.merits or '?') .. '/' .. (x.maxm or '?') .. '  LP'
-        r, g, b = 240, 200, 90
+        cur, need, label, fill = x.lp, 10000, 'LP', 'xp_fill_lp.png'
+        extra = '   Merits ' .. (x.merits or '?') .. '/' .. (x.maxm or '?')
     else
-        cur, need = x.cp, 30000
-        label = 'Job Points ' .. (x.jp or '?') .. '  CP'
-        r, g, b = 160, 230, 140
+        cur, need, label, fill = x.cp, 30000, 'CP', 'xp_fill_cp.png'
+        extra = '   Job Points ' .. (x.jp or '?')
     end
     local W = tonumber(settings.exp_w) or 400
     local px, py = settings.expbar.x, settings.expbar.y
-    x.bg:size(W, 8) x.bg:pos(px, py) x.bg:show()
+    x.bg:size(W, 6) x.bg:pos(px, py) x.bg:show()
+    local job = (p.main_job or '?') .. ' Lv' .. lv
+    if p.sub_job and (p.sub_job_level or 0) > 0 then
+        job = job .. ' / ' .. p.sub_job .. ' Lv' .. p.sub_job_level
+    end
     if cur and need and need > 0 then
-        x.fill:size(math.max(1, math.floor((W - 2) * math.min(1, cur / need))), 6)
-        x.fill:color(r, g, b) x.fill:pos(px + 1, py + 1) x.fill:show()
-        x.text:text(string.format('Lv%d %s  %s / %s', p.main_job_level or 0, label, cur, need))
+        if x.fill_path ~= fill then x.fill_path = fill x.fill:path(C.ICON_DIR .. fill) end
+        x.fill:size(math.max(1, math.floor((W - 2) * math.min(1, cur / need))), 4)
+        x.fill:pos(px + 1, py + 1) x.fill:show()
+        x.text:text(string.format('%s   %s %s/%s%s', job, label, G.commas(cur), G.commas(need), extra or ''))
     else
         x.fill:hide()
-        x.text:text(string.format('Lv%d %s  (zone once to load)', p.main_job_level or 0, label))
+        x.text:text(job .. '   ' .. label .. ' (zone once to load)')
     end
-    x.text:pos(px, py - 14) x.text:show()
+    x.text:pos(px, py + 7) x.text:show()
 end
 
 ---------------------------------------------------------------- help (?) buttons
@@ -5084,7 +5094,7 @@ function G.help_place()
         local w = LAYER.wins[name]
         local pos = settings[LAYER.pos[name]]
         if w and pos and w.is_open() and visible then
-            b:pos(pos.x + 318, pos.y - 5)
+            b:pos(pos.x + 324, pos.y - 5)
             if not b:visible() then b:show() end
         elseif b:visible() then
             b:hide()
