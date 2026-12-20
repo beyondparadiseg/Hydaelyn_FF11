@@ -1,6 +1,6 @@
 _addon.name = 'Hydaelyn'
 _addon.author = 'Rain'
-_addon.version = '3.15.0'
+_addon.version = '3.16.0'
 _addon.commands = {'hydaelyn', 'hy', 'tb'}
 
 -- FFXIV-style hotbars, Tab targeting and cast bar for Windower 4.
@@ -4978,6 +4978,151 @@ function G.xp_draw()
     x.text:pos(px, py - 14) x.text:show()
 end
 
+---------------------------------------------------------------- help (?) buttons
+-- Every window has a ? next to its X. Click it for a short guide beside the window.
+C.HELP = {
+    editor = {
+        'Editor',
+        'Pick a tab, then drag an action onto a hotbar slot.',
+        'Click an action, then click a slot, also works.',
+        'Drag slots onto each other to swap them.',
+        'Right-click a slot to clear it.',
+        '< > picks which bar you are editing (shown in row 1).',
+        'Search: click the box and type. Right-click it to clear.',
+        'Macro On: actions dropped on a filled slot run after it.',
+        'Hover anything for MP, recast and which jobs use it.',
+    },
+    options = {
+        'Options',
+        'Keys: click an action, then press its new key.',
+        '      Right-click an action to remove its key.',
+        'Bars: how many rows show and which bar each shows.',
+        'Targeting: how Tab picks enemies.',
+        'Extras: turn boxes on or off, and the Look.',
+        'Click a setting to change it.',
+        'Move boxes (Extras) shows every box so you can drag it.',
+    },
+    items = {
+        'Item Search',
+        'Type in the box to find an item in every bag.',
+        'Tabs filter by where it is.',
+        'Click an item to see how many are in each bag.',
+        'Drag an item onto a hotbar slot to keep it there.',
+        'The bottom shows free space (! = 5 or fewer left).',
+        'Mog House bags fill after you enter it once per login.',
+    },
+    char = {
+        'Character',
+        'Gear: hover a slot for the item and where it is kept.',
+        'Stats: your stats with the bonus from gear.',
+        'Jobs: every job level (> main, + support).',
+        'Stats fill in after you zone once.',
+    },
+    mount = {
+        'Mounts',
+        'Click a mount to ride it.',
+        'Drag a mount, Random or Dismount onto a hotbar slot.',
+        'Random rides one of your mounts at random.',
+        'Pictures: icons/custom/<Mount>.png',
+    },
+    journal = {
+        'Journal',
+        'Story: your current mission in each storyline.',
+        'Quests: quests in progress. Click an area to fold it.',
+        'Click a quest to see where it starts.',
+        '[Find] opens the map with a pin on that spot.',
+        'Right-click a quest or mission to track it.',
+        'Tracked: right-click removes. //hy track note <text>',
+        "'Starts at' is where it begins, not your next step.",
+        'Zone once if the lists are empty.',
+    },
+    timers = {
+        'Timers',
+        "Times: Vana'diel time and the next daily/weekly reset.",
+        'Alarms: //hy alarm 20:00 <text>   (your clock)',
+        '        //hy alarm in 10m <text>  (once)',
+        '        //hy alarm vana 06:00 <text>',
+        'Right-click an alarm to delete it.',
+    },
+    currency = {
+        'Currency',
+        'Gil and every point currency you have.',
+        'It asks the game for your points when it opens.',
+    },
+    emotes = {
+        'Emotes',
+        'Click: do the emote with no chat text.',
+        'Right-click: do it with the normal text.',
+        'Drag one onto a hotbar slot to keep it.',
+    },
+}
+
+G.help = {btn = {}, open = nil}
+
+-- called while a window is being built, so its ? is rebuilt (and layered) with it
+function G.help_make(name)
+    if not C.HELP[name] then return end
+    local b = ffxi_button(new_box(' ? ', 4))
+    b:bold(true)
+    b:hide()
+    G.help.btn[name] = b
+end
+
+function G.help_box()
+    if not G.help.box then
+        G.help.box = new_box('', 8)
+        G.help.box:bg_color(C.col('bg')) G.help.box:bg_alpha(240)
+        G.help.box:stroke_width(1) G.help.box:stroke_alpha(200)
+        LAYER.owner[G.help.box] = 'top'
+    end
+    return G.help.box
+end
+
+-- keep each ? next to its window's X (runs every tick; cheap)
+function G.help_place()
+    for name, b in pairs(G.help.btn) do
+        local w = LAYER.wins[name]
+        local pos = settings[LAYER.pos[name]]
+        if w and pos and w.is_open() and visible then
+            b:pos(pos.x + 318, pos.y - 5)
+            if not b:visible() then b:show() end
+        elseif b:visible() then
+            b:hide()
+        end
+    end
+    -- the guide closes with its window
+    local n = G.help.open
+    if n and not (LAYER.wins[n] and LAYER.wins[n].is_open() and visible) then
+        G.help.open = nil
+        if G.help.box then G.help.box:hide() end
+    end
+    if G.help.open and G.help.box then
+        local pos = settings[LAYER.pos[G.help.open]]
+        G.help.box:pos(pos.x + 400, pos.y)
+    end
+end
+
+-- click on a ?: show or hide that window's guide
+function G.help_click(x, y)
+    for name, b in pairs(G.help.btn) do
+        if b:visible() and b:hover(x, y) then
+            local box = G.help_box()
+            if G.help.open == name then
+                G.help.open = nil
+                box:hide()
+            else
+                G.help.open = name
+                local L = C.HELP[name]
+                box:text(L[1] .. '\n' .. table.concat(L, '\n', 2))
+                G.help_place()
+                box:show()
+            end
+            return true
+        end
+    end
+    return false
+end
+
 ---------------------------------------------------------------- show / hide
 local hide_zone, hide_cut = false, false   -- zoning, cutscene
 local ghost = nil                          -- label that follows the mouse while dragging
@@ -5030,10 +5175,12 @@ function LAYER.raise(name)
     for _, o in ipairs(LAYER.objs[name] or {}) do pcall(o.destroy, o) end
     LAYER.capture = {}
     w.create()
+    G.help_make(name)
     LAYER.objs[name], LAYER.capture = LAYER.capture, nil
     for _, o in ipairs(LAYER.objs[name]) do LAYER.owner[o] = name end
     w.show(true)
     w.draw()
+    if G.help_place then G.help_place() end
     LAYER.make_tip()
     LAYER.occlude()
 end
@@ -5370,6 +5517,7 @@ windower.register_event('mouse', function(type, x, y, delta, blocked)
         end
         return true
     end
+    if type == 1 and G.help_click(x, y) then swallow_up = true return true end
     if not LAYER.hit and G.rd.target and G.rd.title and not G.rd.sample and
        ((type == 1 and G.rd.close:hover(x, y)) or (type == 4 and G.rd.title:hover(x, y))) then
         G.rd_set(nil) swallow_up = true return true
@@ -6233,6 +6381,7 @@ local function loop()
     cast_step(0.05)
     G.fly_step(0.05)
     if G.count then G.count_tick() end
+    G.help_place()
     if G.bigbox and G.big_until and os.clock() > G.big_until then G.bigbox:hide() G.big_until = nil end
     if G.rd.target then G.rd_draw() end
     G.fade_step(0.05)
@@ -6278,6 +6427,7 @@ windower.register_event('load', function()
         local w = LAYER.wins[name]
         LAYER.capture = {}
         w.create()
+        G.help_make(name)
         LAYER.objs[name], LAYER.capture = LAYER.capture, nil
         for _, o in ipairs(LAYER.objs[name]) do LAYER.owner[o] = name end
         w.show(false)

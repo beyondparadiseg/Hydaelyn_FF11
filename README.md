@@ -1,4 +1,4 @@
-# Hydaelyn v3.15.0
+# Hydaelyn v3.16.0
 
 FFXIV-style hotbars, Tab targeting and combat UI for Windower 4. By Rain. (Formerly TabBar. `//tb` still works as a short command.)
 
@@ -129,6 +129,9 @@ Click to emote with no chat text, right-click for the normal emote with text, or
 - **Damage numbers**: damage dealt (white, gold crits), taken (red), heals (green).
 - **Target marks**: `//hy mark 1` puts [1] by a mob's name. `//hy mark next` targets the lowest mark.
 - Everything hides while zoning and in cutscenes.
+
+## Help
+Every window has a **?** next to its **X**. Click it for a short guide beside the window; click it again to hide it.
 
 ## Moving things
 Windows stack like FFXIV: the one you open or click comes to the front.
