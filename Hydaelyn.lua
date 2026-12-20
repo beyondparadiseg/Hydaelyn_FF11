@@ -1,6 +1,6 @@
 _addon.name = 'Hydaelyn'
 _addon.author = 'Rain'
-_addon.version = '3.16.3'
+_addon.version = '3.16.4'
 _addon.commands = {'hydaelyn', 'hy', 'tb'}
 
 -- FFXIV-style hotbars, Tab targeting and cast bar for Windower 4.
@@ -2946,6 +2946,41 @@ local OPT_ITEMS = {
     },
 }
 
+-- split the long tabs into titled sections (a header row is {header = 'Name'})
+C.OPT_SECTIONS = {
+    Bars = {
+        {'Rows', {'Rows on screen', 'Row 1 shows bar', 'Row 2 shows bar', 'Row 3 shows bar',
+                  'Row 4 shows bar', 'Row 5 shows bar', 'Lock bars (no grips)'}},
+        {'Icons', {'Icons', 'Icon size', 'Names under icons', 'Name size', 'FFXI status icons'}},
+    },
+    Extras = {
+        {'Hotbars', {'Cooldown timers', 'Gray out unusable', 'Glow on missing buffs', 'WS ready / chain glow',
+                     'Queue during casts', 'Queue wait after cast', 'Fade out of combat', 'Faded bars show'}},
+        {'Target and enemies', {'Target bar', 'Enemy list', 'Focus bar', 'Enemy cast bar', 'Damage numbers'}},
+        {'Your info', {'Cast bar', 'Job gauge + SP ready', 'Cooldown list', 'Experience bar', 'Quest tracker'}},
+        {'Look', {'Look', 'Job/status icon packs', 'Hide my name', 'Find map size'}},
+        {'Moving boxes', {'Move boxes (all)', 'Show cast bar to move it'}},
+    },
+}
+for tab, secs in pairs(C.OPT_SECTIONS) do
+    local by, used, out = {}, {}, {}
+    for _, it in ipairs(OPT_ITEMS[tab]) do by[it.label] = it end
+    for _, sec in ipairs(secs) do
+        out[#out + 1] = {header = sec[1]}
+        for _, l in ipairs(sec[2]) do
+            if by[l] then out[#out + 1] = by[l] used[l] = true end
+        end
+    end
+    local other = false
+    for _, it in ipairs(OPT_ITEMS[tab]) do
+        if not used[it.label] then
+            if not other then out[#out + 1] = {header = 'Other'} other = true end
+            out[#out + 1] = it
+        end
+    end
+    OPT_ITEMS[tab] = out
+end
+
 local function create_options()
     opt.panel = images.new({pos = {x = 0, y = 0}, size = {width = 400, height = 520},
                             texture = {path = C.ICON_DIR .. C.PANEL, fit = false}, draggable = false})
@@ -2973,7 +3008,7 @@ local function opt_items()
     if not opt.filter then return items end
     local f, out = opt.filter:lower(), {}
     for _, it in ipairs(items) do
-        if it.label:lower():find(f, 1, true) then out[#out + 1] = it end
+        if it.label and it.label:lower():find(f, 1, true) then out[#out + 1] = it end
     end
     return out
 end
@@ -3014,7 +3049,11 @@ local function draw_options()
         local row = opt.rows[r]
         row:bg_alpha(0)
         row:color(235, 238, 248)
-        if it then
+        if it and it.header then
+            local h = '-- ' .. it.header .. ' '
+            line = h .. string.rep('-', 38 - #h)
+            row:color(C.col('accent'))
+        elseif it then
             local val
             if opt.tab == 'Keys' then
                 if opt.capture == it.src then
@@ -3111,7 +3150,7 @@ local function options_mouse(type, x, y, delta)
     for r = 1, C.OPT_ROWS do
         if opt.rows[r]:hover(x, y) then
             local it = items[opt.scroll + r]
-            if it then
+            if it and not it.header then
                 if opt.tab == 'Keys' then
                     if right then
                         clear_key(it.src)

@@ -1,4 +1,4 @@
-# Hydaelyn v3.16.3
+# Hydaelyn v3.16.4
 
 FFXIV-style hotbars, Tab targeting and combat UI for Windower 4. By Rain. (Formerly TabBar. `//tb` still works as a short command.)
 
