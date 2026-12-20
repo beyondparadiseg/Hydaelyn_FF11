@@ -1,6 +1,6 @@
 _addon.name = 'Hydaelyn'
 _addon.author = 'Rain'
-_addon.version = '3.17.3'
+_addon.version = '3.17.4'
 _addon.commands = {'hydaelyn', 'hy', 'tb'}
 
 -- FFXIV-style hotbars, Tab targeting and cast bar for Windower 4.
@@ -72,6 +72,7 @@ local defaults = {
     icons   = true,   -- false = text buttons
     icon_size = 40,
     names   = true,   -- short name under each icon
+    sub_bars = true,  -- each main/sub job pair gets its own bars file
     name_size = 9,    -- font size of the names
     game_icons = true, -- use FFXI's own status/item icons when it can
     spacing = 78,     -- pixels between text buttons
@@ -236,6 +237,22 @@ local function load_bars(quiet)
             local ok, result = pcall(fn)
             if ok and type(result) == 'table' then
                 bars = result
+                -- own bars per sub job: no MAIN_SUB file yet, so start one from these bars
+                local m, sj = job.main, job.sub
+                if settings.sub_bars and m and sj and not path:find(m .. '_' .. sj .. '.lua', 1, true)
+                   and path ~= C.DATA .. 'bars.lua' then
+                    local dir = path:match('^(.*/)')
+                    local new = dir .. m .. '_' .. sj .. '.lua'
+                    local src = fn and io.open(path, 'r')
+                    local text = src and src:read('*a')
+                    if src then src:close() end
+                    local out = text and io.open(new, 'w')
+                    if out then
+                        out:write(text) out:close()
+                        msg('Made bars for ' .. m .. '/' .. sj .. ' (copy of ' .. short(path) .. ')')
+                        path = new
+                    end
+                end
                 if active_file ~= path and not quiet then msg('Using ' .. short(path)) end
                 active_file = path
             else
@@ -2873,6 +2890,7 @@ local OPT_ITEMS = {
         {label = 'Name size',           value = num('name_size'), change = cycle_num('name_size', 7, 16, 1)},
         {label = 'FFXI status icons',   value = onoff('game_icons'), change = flip('game_icons')},
         {label = 'Lock bars (no grips)', value = onoff('locked'), change = flip('locked')},
+        {label = 'Own bars per sub job', value = onoff('sub_bars'), change = flip('sub_bars')},
     },
     Targeting = {
         {label = 'Tab picks',
@@ -2963,7 +2981,8 @@ local OPT_ITEMS = {
 C.OPT_SECTIONS = {
     Bars = {
         {'Rows', {'Rows on screen', 'Row 1 shows bar', 'Row 2 shows bar', 'Row 3 shows bar',
-                  'Row 4 shows bar', 'Row 5 shows bar', 'Lock bars (no grips)'}},
+                  'Row 4 shows bar', 'Row 5 shows bar', 'Lock bars (no grips)',
+                  'Own bars per sub job'}},
         {'Icons', {'Icons', 'Icon size', 'Names under icons', 'Name size', 'FFXI status icons'}},
     },
     Extras = {

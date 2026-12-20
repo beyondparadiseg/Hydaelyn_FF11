@@ -1,4 +1,4 @@
-# Hydaelyn v3.17.3
+# Hydaelyn v3.17.4
 
 FFXIV-style hotbars, Tab targeting and combat UI for Windower 4. By Rain. (Formerly TabBar. `//tb` still works as a short command.)
 
@@ -54,6 +54,8 @@ Bars switch when you change jobs. First file found wins:
 3. `data/jobs/RDM_WHM.lua`
 4. `data/jobs/RDM.lua`
 5. `data/bars.lua`
+
+Own bars per sub job (Options > Bars, on by default): the first time you play a main/sub pair, Hydaelyn copies your main job's bars into `RDM_WHM.lua`, so each sub job keeps its own bars.
 
 ## Editor (U)
 - Tabs: All, Magic, Ability, Pet, WS, Trust, Item, Gear, Basic. Only what you have learned and can use at your level.
