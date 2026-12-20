@@ -1,6 +1,6 @@
 _addon.name = 'Hydaelyn'
 _addon.author = 'Rain'
-_addon.version = '3.17.2'
+_addon.version = '3.17.3'
 _addon.commands = {'hydaelyn', 'hy', 'tb'}
 
 -- FFXIV-style hotbars, Tab targeting and cast bar for Windower 4.
@@ -124,7 +124,6 @@ local defaults = {
     cdlist  = {x = 1150, y = 520},
     flytext = true,   -- floating damage and heal numbers
     mob_castbar = true, -- progress bar under the target bar when a mob casts or readies a move
-    block_macro_bar = true, -- keep Ctrl/Alt from opening FFXI's own macro bar
     combat_fade = true, -- hotbars go see-through out of combat
     fade_alpha = 30,    -- how visible faded hotbars are (percent)
     macro_wait = 2,   -- seconds between actions when the editor builds a macro
@@ -2900,7 +2899,6 @@ local OPT_ITEMS = {
         {label = 'WS ready / chain glow', value = onoff('ws_helper'), change = flip('ws_helper')},
         {label = 'Queue during casts',   value = onoff('queue'),     change = flip('queue')},
         {label = 'Fade out of combat',   value = onoff('combat_fade'), change = flip('combat_fade')},
-        {label = 'Hide FFXI macro bar',  value = onoff('block_macro_bar'), change = flip('block_macro_bar')},
         {label = 'Faded bars show',      value = function() return settings.fade_alpha .. '%' end,
          change = cycle_num('fade_alpha', 10, 80, 10)},
         {label = 'Look',                 value = function() return settings.theme == 'blue' and 'Blue (FFXI)' or 'Dark (FFXIV)' end,
@@ -2970,8 +2968,7 @@ C.OPT_SECTIONS = {
     },
     Extras = {
         {'Hotbars', {'Cooldown timers', 'Gray out unusable', 'Glow on missing buffs', 'WS ready / chain glow',
-                     'Queue during casts', 'Queue wait after cast', 'Fade out of combat', 'Faded bars show',
-                     'Hide FFXI macro bar'}},
+                     'Queue during casts', 'Queue wait after cast', 'Fade out of combat', 'Faded bars show'}},
         {'Target and enemies', {'Target bar', 'Enemy list', 'Focus bar', 'Enemy cast bar', 'Damage numbers'}},
         {'Your info', {'Cast bar', 'Job gauge + SP ready', 'Cooldown list', 'Menu bar', 'Experience bar', 'Quest tracker'}},
         {'Look', {'Look', 'Job/status icon packs', 'Hide my name', 'Find map size'}},
@@ -5999,15 +5996,6 @@ windower.register_event('keyboard', function(dik, pressed, flags, blocked)
         if pressed and (typing or opt.capture) then
             held[dik] = true
             return true
-        end
-        -- Ctrl/Alt alone open FFXI's macro bar; Hydaelyn's rows use them instead.
-        -- Still passed through while the chat line is open (Ctrl+V paste etc.).
-        if pressed and mod ~= 'shift' and settings.block_macro_bar then
-            local info = windower.ffxi.get_info()
-            if info and not info.chat_open then
-                held[dik] = true
-                return true
-            end
         end
         return
     end
