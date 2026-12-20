@@ -1,6 +1,6 @@
 _addon.name = 'Hydaelyn'
 _addon.author = 'Rain'
-_addon.version = '3.16.4'
+_addon.version = '3.17.0'
 _addon.commands = {'hydaelyn', 'hy', 'tb'}
 
 -- FFXIV-style hotbars, Tab targeting and cast bar for Windower 4.
@@ -99,7 +99,9 @@ local defaults = {
     quest_tracker = true,
     theme   = 'dark',
     timerswin = {x = 560, y = 160}, currencywin = {x = 600, y = 160}, emoteswin = {x = 640, y = 160},
-    exp_bar = true,                   -- FFXIV-style experience bar
+    exp_bar = true,
+    menu_bar = true,                  -- FFXIV-style menu buttons
+    menubar = {x = 1180, y = 1032},                   -- FFXIV-style experience bar
     expbar  = {x = 760, y = 1040},
     exp_w   = 400,  -- 'dark' (FFXIV style) or 'blue' (FFXI style)
     jr_closed = {},   -- quest areas folded shut in the Journal
@@ -547,6 +549,10 @@ local function icon_for(slot)
             elseif cmd:find(' motion$') then kind = 'emote'
             elseif cmd:find('^//gs equip') or cmd:find('^/equipset') or cmd:find('^/lockstyle') then kind = 'gear' end
         end
+        -- Hydaelyn menu buttons (Journal, Map...) use the menu bar pictures
+        if not path and C.MENU_ICON and C.MENU_ICON[cmd] then
+            path = C.ICON_DIR .. 'menu/' .. C.MENU_ICON[cmd] .. '.png'
+        end
         -- Mount Roulette can have its own picture: icons/custom/Mount Roulette.png
         if not path and cmd:find('^//hy mount random') and windower.file_exists(C.ICON_DIR .. 'custom/Mount Roulette.png') then
             path = C.ICON_DIR .. 'custom/Mount Roulette.png'
@@ -742,7 +748,8 @@ end
 
 -- give newer windows their default key once, if nothing uses that key or action yet.
 -- If you remove one later it stays removed (remembered in settings.keys_added).
-C.NEW_KEYS = {{'i', 'items'}, {'c', 'character'}, {'m', 'mounts'}, {'j', 'journal'}}
+C.NEW_KEYS = {{'i', 'items'}, {'c', 'character'}, {'m', 'mounts'}, {'j', 'journal'},
+              {'shift+m', 'map'}, {'shift+t', 'timers'}, {'shift+c', 'currency'}, {'shift+e', 'emotes'}}
 function C.add_new_keys()
     settings.keys_added = settings.keys_added or {}
     local changed, added = false, {}
@@ -1830,6 +1837,10 @@ local function build_list()
     }) do
         list[#list + 1] = {name = e.name, kind = 'Basic', level = 0, cmd = e.cmd}
     end
+    -- Hydaelyn windows (same as the menu bar)
+    for _, m in ipairs(C.MENU) do
+        list[#list + 1] = {name = 'Open ' .. m.name, label = m.short, kind = 'Basic', level = 0, cmd = m.cmd}
+    end
 
     -- gear: FFXI equip/lockstyle sets and your GearSwap sets
     for _, e in ipairs(G.gear_list()) do
@@ -2903,6 +2914,8 @@ local OPT_ITEMS = {
              if n > 900 then n = 240 end
              settings.map_size = n config.save(settings) G.rd_draw()
          end},
+        {label = 'Menu bar',             value = onoff('menu_bar'),
+         change = function() settings.menu_bar = not settings.menu_bar config.save(settings) G.mb_draw() end},
         {label = 'Experience bar',       value = onoff('exp_bar'),
          change = function() settings.exp_bar = not settings.exp_bar config.save(settings) G.xp_draw() end},
         {label = 'Quest tracker',        value = onoff('quest_tracker'),
@@ -2957,7 +2970,7 @@ C.OPT_SECTIONS = {
         {'Hotbars', {'Cooldown timers', 'Gray out unusable', 'Glow on missing buffs', 'WS ready / chain glow',
                      'Queue during casts', 'Queue wait after cast', 'Fade out of combat', 'Faded bars show'}},
         {'Target and enemies', {'Target bar', 'Enemy list', 'Focus bar', 'Enemy cast bar', 'Damage numbers'}},
-        {'Your info', {'Cast bar', 'Job gauge + SP ready', 'Cooldown list', 'Experience bar', 'Quest tracker'}},
+        {'Your info', {'Cast bar', 'Job gauge + SP ready', 'Cooldown list', 'Menu bar', 'Experience bar', 'Quest tracker'}},
         {'Look', {'Look', 'Job/status icon packs', 'Hide my name', 'Find map size'}},
         {'Moving boxes', {'Move boxes (all)', 'Show cast bar to move it'}},
     },
@@ -5027,6 +5040,113 @@ function G.xp_draw()
     x.text:pos(px, py + 7) x.text:show()
 end
 
+---------------------------------------------------------------- menu bar (like FFXIV's main menu)
+-- A row of buttons that open Hydaelyn's windows. Click to open, hover for the name
+-- and key, drag a button onto a hotbar slot to keep it there.
+C.MENU = {
+    {name = 'Character',   short = 'Char',     icon = 'character', cmd = '//hy char',     src = 'character'},
+    {name = 'Journal',     short = 'Journal',  icon = 'journal',   cmd = '//hy journal',  src = 'journal'},
+    {name = 'Item Search', short = 'Items',    icon = 'items',     cmd = '//hy items',    src = 'items'},
+    {name = 'Mounts',      short = 'Mounts',   icon = 'mounts',    cmd = '//hy mount',    src = 'mounts'},
+    {name = 'My Map',      short = 'Map',      icon = 'map',       cmd = '//hy map',      src = 'map'},
+    {name = 'Timers',      short = 'Timers',   icon = 'timers',    cmd = '//hy timers',   src = 'timers'},
+    {name = 'Currency',    short = 'Currency', icon = 'currency',  cmd = '//hy currency', src = 'currency'},
+    {name = 'Emotes',      short = 'Emotes',   icon = 'emotes',    cmd = '//hy emotes',   src = 'emotes'},
+    {name = 'Editor',      short = 'Editor',   icon = 'editor',    cmd = '//hy edit',     src = 'editor'},
+    {name = 'Options',     short = 'Options',  icon = 'options',   cmd = '//hy options',  src = 'options'},
+}
+C.MENU_ICON = {}
+for _, m in ipairs(C.MENU) do C.MENU_ICON[m.cmd] = m.icon end
+C.MB_SIZE, C.MB_STEP = 26, 32
+
+G.mb = {icons = {}, hover = nil}
+
+function G.mb_create()
+    local mb = G.mb
+    mb.bg = images.new({pos = {x = 0, y = 0}, size = {width = 10, height = 34},
+                        texture = {path = C.ICON_DIR .. 'white.png', fit = false}, draggable = false})
+    mb.bg:color(C.col('bg')) mb.bg:alpha(200)
+    for i, m in ipairs(C.MENU) do
+        mb.icons[i] = images.new({pos = {x = 0, y = 0}, size = {width = C.MB_SIZE, height = C.MB_SIZE},
+                                  texture = {path = C.ICON_DIR .. 'menu/' .. m.icon .. '.png', fit = false},
+                                  draggable = false})
+    end
+    mb.grip = new_box('::', 3)
+    mb.grip:color(180, 180, 180)
+    mb.tip = new_box('', 5)
+    mb.tip:bg_color(C.col('bg')) mb.tip:bg_alpha(230)
+    mb.tip:stroke_width(1) mb.tip:stroke_alpha(200)
+    LAYER.owner[mb.tip] = 'top'
+    G.mb_draw()
+end
+
+function G.mb_draw()
+    local mb = G.mb
+    if not mb.bg then return end
+    local on = settings.menu_bar and visible
+    if not on then
+        mb.bg:hide() mb.grip:hide() mb.tip:hide()
+        for _, ic in ipairs(mb.icons) do ic:hide() end
+        return
+    end
+    local x, y = settings.menubar.x, settings.menubar.y
+    mb.bg:pos(x - 4, y - 4)
+    mb.bg:size(#C.MENU * C.MB_STEP + 2, C.MB_SIZE + 8)
+    mb.bg:show()
+    for i, ic in ipairs(mb.icons) do
+        ic:pos(x + (i - 1) * C.MB_STEP, y)
+        ic:alpha(mb.hover == i and 255 or 200)
+        ic:show()
+    end
+    mb.grip:pos(x - 22, y + 4)
+    if settings.locked and not G.moving then mb.grip:hide() else mb.grip:show() end
+end
+
+-- which button is under the mouse
+function G.mb_at(x, y)
+    if not (settings.menu_bar and visible and G.mb.bg) then return nil end
+    local bx, by = settings.menubar.x, settings.menubar.y
+    if y < by or y > by + C.MB_SIZE then return nil end
+    local i = math.floor((x - bx) / C.MB_STEP) + 1
+    if i < 1 or i > #C.MENU or (x - bx) - (i - 1) * C.MB_STEP > C.MB_SIZE then return nil end
+    return i
+end
+
+-- every tick: hover light + name and key
+function G.mb_tick()
+    local mb = G.mb
+    if not mb.bg then return end
+    local i = (C.mx and G.mb_at(C.mx, C.my)) or nil
+    if i ~= mb.hover then
+        mb.hover = i
+        G.mb_draw()
+        if i then
+            local m = C.MENU[i]
+            local ks = keys_for(m.src)
+            mb.tip:text(m.name .. (ks[1] and ('  [' .. pretty_key(ks[1]) .. ']') or ''))
+            mb.tip:pos(settings.menubar.x + (i - 1) * C.MB_STEP, settings.menubar.y - 30)
+            mb.tip:show()
+        else
+            mb.tip:hide()
+        end
+    end
+end
+
+-- mouse down on the bar: click opens, drag puts it on a hotbar; :: grip moves the bar
+function G.mb_press(x, y)
+    if not (settings.menu_bar and visible and G.mb.bg) then return false end
+    if G.mb.grip:visible() and G.mb.grip:hover(x, y) then
+        return 'move'
+    end
+    local i = G.mb_at(x, y)
+    if not i then return false end
+    local m = C.MENU[i]
+    G.inv.press = {e = {name = m.name}, x = x, y = y, moved = false,
+                   slot = {label = m.short, cmd = m.cmd},
+                   click = function() windower.send_command(m.cmd:sub(3)) end}
+    return true
+end
+
 ---------------------------------------------------------------- help (?) buttons
 -- Every window has a ? next to its X. Click it for a short guide beside the window.
 C.HELP = {
@@ -5132,7 +5252,7 @@ function G.help_place()
     for name, b in pairs(G.help.btn) do
         local w = LAYER.wins[name]
         local pos = settings[LAYER.pos[name]]
-        if w and pos and w.is_open() and visible then
+        if w and pos and w.is_open() then
             b:pos(pos.x + 324, pos.y - 5)
             if not b:visible() then b:show() end
         elseif b:visible() then
@@ -5141,7 +5261,7 @@ function G.help_place()
     end
     -- the guide closes with its window
     local n = G.help.open
-    if n and not (LAYER.wins[n] and LAYER.wins[n].is_open() and visible) then
+    if n and not (LAYER.wins[n] and LAYER.wins[n].is_open()) then
         G.help.open = nil
         if G.help.box then G.help.box:hide() end
     end
@@ -5293,6 +5413,7 @@ function LAYER.ok(name) return LAYER.hit == nil or LAYER.hit == name end
 
 local function show(on)
     visible = on
+    if G.mb_draw then G.mb_draw() end
     local n = shown_count()
     for r = 1, C.MAX_ROWS do
         local row = rows[r]
@@ -5451,6 +5572,9 @@ windower.register_event('mouse', function(type, x, y, delta, blocked)
                 local key = drag.win.spec.pos
                 settings[key].x, settings[key].y = x - drag.dx, y - drag.dy
                 G.lw_draw(drag.win)
+            elseif drag.kind == 'menubar' then
+                settings.menubar.x, settings.menubar.y = x - drag.dx, y - drag.dy
+                G.mb_draw()
             elseif drag.kind == 'xp' then
                 settings.expbar.x, settings.expbar.y = x - drag.dx, y - drag.dy
                 G.xp_draw()
@@ -5567,6 +5691,16 @@ windower.register_event('mouse', function(type, x, y, delta, blocked)
         return true
     end
     if type == 1 and G.help_click(x, y) then swallow_up = true return true end
+    if type == 1 then
+        local mp = G.mb_press(x, y)
+        if mp == 'move' then
+            drag = {kind = 'menubar', dx = x - settings.menubar.x, dy = y - settings.menubar.y}
+            return true
+        elseif mp then
+            swallow_up = true
+            return true
+        end
+    end
     if not LAYER.hit and G.rd.target and G.rd.title and not G.rd.sample and
        ((type == 1 and G.rd.close:hover(x, y)) or (type == 4 and G.rd.title:hover(x, y))) then
         G.rd_set(nil) swallow_up = true return true
@@ -6076,8 +6210,18 @@ windower.register_event('addon command', function(cmd, ...)
         end
         local open = {}
         for _, name in ipairs(LAYER.order) do if LAYER.wins[name].is_open() then open[#open + 1] = name end end
-        msg(string.format('Text boxes %d, showing %d, hidden under windows %d. Open (back to front): %s',
-            n, vis, cov, #open > 0 and table.concat(open, ', ') or 'none'))
+        msg(string.format('v%s. Text boxes %d, showing %d, hidden under windows %d. Open (back to front): %s',
+            _addon.version, n, vis, cov, #open > 0 and table.concat(open, ', ') or 'none'))
+        for _, name in ipairs(open) do
+            local b = G.help.btn[name]
+            if not b then msg('  ' .. name .. ': no ? button made')
+            else
+                local bx, by = b:pos()
+                msg(string.format('  %s ?: showing %s, wanted %s, covered %s, at %s,%s',
+                    name, tostring(LAYER.tvis(b)), tostring(LAYER.want[b]), tostring(LAYER.cov[b] or false),
+                    tostring(bx), tostring(by)))
+            end
+        end
     elseif cmd == 'mount' or cmd == 'mounts' then
         local a = table.concat(args, ' ')
         if a == '' then G.mnt_open(not G.mnt.open)
@@ -6430,7 +6574,9 @@ local function loop()
     cast_step(0.05)
     G.fly_step(0.05)
     if G.count then G.count_tick() end
-    G.help_place()
+    pcall(G.mb_tick)
+    local ok, err = pcall(G.help_place)
+    if not ok and not G.help.warned then G.help.warned = true msg('Help button problem: ' .. tostring(err)) end
     if G.bigbox and G.big_until and os.clock() > G.big_until then G.bigbox:hide() G.big_until = nil end
     if G.rd.target then G.rd_draw() end
     G.fade_step(0.05)
@@ -6471,6 +6617,7 @@ windower.register_event('load', function()
     G.jr_trk_create()
     G.rd_create()
     G.xp_create()
+    G.mb_create()
     G.jr_load()
     for _, name in ipairs(LAYER.order) do
         local w = LAYER.wins[name]

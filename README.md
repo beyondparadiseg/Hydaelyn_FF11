@@ -1,4 +1,4 @@
-# Hydaelyn v3.16.4
+# Hydaelyn v3.17.0
 
 FFXIV-style hotbars, Tab targeting and combat UI for Windower 4. By Rain. (Formerly TabBar. `//tb` still works as a short command.)
 
@@ -26,10 +26,14 @@ Change any key in Options (O) > Keys, or in `data/keys.lua`.
 | C | Character window |
 | M | Mounts window |
 | J | Journal (story, quests, tracked) |
+| Shift+M | My map |
+| Shift+T | Timers |
+| Shift+C | Currency |
+| Shift+E | Emotes |
 | F / Shift+F | Set focus target / target your focus |
 | Scroll Lock | Hide or show everything Hydaelyn draws |
 
-Unbound actions you can give a key in Options > Keys: Mark target 1-3, Clear target mark, Target next mark.
+New keys are only added if that key is free. Unbound actions you can give a key in Options > Keys: Pull countdown, Mark target 1-3, Clear target mark, Target next mark.
 Letters only work while chat is closed. If you move with WASD, don't bind W A S D.
 
 ## Hotbars
@@ -129,6 +133,12 @@ Click to emote with no chat text, right-click for the normal emote with text, or
 - **Damage numbers**: damage dealt (white, gold crits), taken (red), heals (green).
 - **Target marks**: `//hy mark 1` puts [1] by a mob's name. `//hy mark next` targets the lowest mark.
 - Everything hides while zoning and in cutscenes.
+
+## Menu bar
+A row of buttons (like FFXIV's main menu) for Character, Journal, Item Search, Mounts, My map, Timers, Currency, Emotes, Editor and Options.
+- Click a button to open that window. Hover to see its name and key.
+- Drag a button onto a hotbar slot to keep it there. The Editor's Basic tab has them too ("Open Journal"...).
+- Move it by its `::` grip (or in Move mode). Turn it off in Options > Extras > Menu bar.
 
 ## Help
 Every window has a **?** next to its **X**. Click it for a short guide beside the window; click it again to hide it.
