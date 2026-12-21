@@ -11,11 +11,3 @@ data/*/
 !data/bars.lua
 !data/trusts.lua
 
-# Square Enix / other people's pictures: each player gets their own
-icons/custom/
-icons/ffxi/
-icons/jobIcons/
-icons/buffIcons/
-tools/ffxiv_icons/
-tools/mount_images/
-maps/
