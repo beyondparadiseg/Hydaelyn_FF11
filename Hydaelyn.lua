@@ -1,6 +1,6 @@
 _addon.name = 'Hydaelyn'
 _addon.author = 'Rain'
-_addon.version = '3.18.1'
+_addon.version = '3.19.0'
 _addon.commands = {'hydaelyn', 'hy', 'tb'}
 
 -- FFXIV-style hotbars, Tab targeting and cast bar for Windower 4.
@@ -100,7 +100,9 @@ local defaults = {
     quest_tracker = true,
     theme   = 'dark',
     timerswin = {x = 560, y = 160}, currencywin = {x = 600, y = 160}, emoteswin = {x = 640, y = 160},
-    craftwin = {x = 680, y = 160},
+    craftwin = {x = 680, y = 160}, teleportwin = {x = 720, y = 160}, placeswin = {x = 760, y = 160},
+    warn_hp = 30,                     -- low HP warning below this % (0 = off)
+    warn_buffs = 'Refresh,Haste',     -- buffs to warn about before they wear off ('' = off)
     exp_bar = true,
     menu_bar = true,                  -- FFXIV-style menu buttons
     menubar = {x = 1180, y = 1032},
@@ -696,6 +698,8 @@ local function parse_action(v)
     if low == 'currency' then return {kind = 'cmd', cmd = '//hy currency'} end
     if low == 'emotes' then return {kind = 'cmd', cmd = '//hy emotes'} end
     if low == 'crafting' or low == 'crafting log' then return {kind = 'cmd', cmd = '//hy craft'} end
+    if low == 'teleport' then return {kind = 'cmd', cmd = '//hy teleport'} end
+    if low == 'places' then return {kind = 'cmd', cmd = '//hy places'} end
     if low == 'countdown' then return {kind = 'cmd', cmd = '//hy countdown 10'} end
     if s:sub(1, 1) == '/' then return {kind = 'cmd', cmd = s} end
     return nil
@@ -2828,6 +2832,8 @@ for _, a in ipairs({
     {label = 'Currency',        src = 'currency'},
     {label = 'Emotes',          src = 'emotes'},
     {label = 'Crafting log',    src = 'crafting'},
+    {label = 'Teleport',        src = 'teleport'},
+    {label = 'Places',          src = 'places'},
     {label = 'Pull countdown',  src = 'countdown'},
     {label = 'Mark target 1',   src = '//hy mark 1'},
     {label = 'Mark target 2',   src = '//hy mark 2'},
@@ -2940,6 +2946,21 @@ local OPT_ITEMS = {
              if n > 900 then n = 240 end
              settings.map_size = n config.save(settings) G.rd_draw()
          end},
+        {label = 'Low HP warning',
+         value = function() return (tonumber(settings.warn_hp) or 0) > 0 and (settings.warn_hp .. '%') or 'Off' end,
+         change = function()
+             local steps = {0, 20, 30, 40, 50}
+             local cur, nxt = tonumber(settings.warn_hp) or 0, 0
+             for i, v in ipairs(steps) do if v == cur then nxt = steps[i % #steps + 1] end end
+             settings.warn_hp = nxt config.save(settings)
+         end},
+        {label = 'Buff warnings',
+         value = function() return (settings.warn_buffs or '') ~= '' and settings.warn_buffs:sub(1, 14) or 'Off' end,
+         change = function()
+             settings.warn_buffs = (settings.warn_buffs or '') ~= '' and '' or 'Refresh,Haste'
+             config.save(settings)
+             msg('Pick buffs with //hy warn buffs Refresh,Haste,Protect')
+         end},
         {label = 'Your status + timers', value = onoff('my_status'),
          change = function() settings.my_status = not settings.my_status config.save(settings) G.ms_draw() end},
         {label = 'Pet bar',              value = onoff('pet_bar'),
@@ -3008,7 +3029,7 @@ C.OPT_SECTIONS = {
         {'Hotbars', {'Cooldown timers', 'Gray out unusable', 'Glow on missing buffs', 'WS ready / chain glow',
                      'Queue during casts', 'Queue wait after cast', 'Fade out of combat', 'Faded bars show'}},
         {'Target and enemies', {'Target bar', 'Enemy list', 'Focus bar', 'Enemy cast bar', 'Damage numbers'}},
-        {'Your info', {'Cast bar', 'Your status + timers', 'Pet bar', 'Job gauge + SP ready', 'Cooldown list', 'Menu bar', 'Experience bar', 'Quest tracker'}},
+        {'Your info', {'Cast bar', 'Your status + timers', 'Low HP warning', 'Buff warnings', 'Pet bar', 'Job gauge + SP ready', 'Cooldown list', 'Menu bar', 'Experience bar', 'Quest tracker'}},
         {'Look', {'Look', 'Job/status icon packs', 'Hide my name', 'Find map size'}},
         {'Moving boxes', {'Move boxes (all)', 'Show cast bar to move it', 'Save layout', 'Save as new layout', 'Switch layout'}},
     },
@@ -3839,6 +3860,22 @@ function G.mnt_build()
         end
     end
     table.sort(out, function(a, b) return a:lower() < b:lower() end)
+    G.mnt.mine = {}
+    for _, n in ipairs(out) do G.mnt.mine[n:lower()] = true end
+    G.mnt.owned = #out
+    if G.mnt.all then
+        -- collection view: every mount in the game, yours first-class, the rest grayed out
+        local all, got = {}, {}
+        for _, m in pairs(res.mounts or {}) do
+            if type(m) == 'table' and m.en and m.en ~= '' and not got[m.en:lower()] then
+                got[m.en:lower()] = true
+                all[#all + 1] = m.en
+            end
+        end
+        for _, n in ipairs(out) do if not got[n:lower()] then all[#all + 1] = n end end
+        table.sort(all, function(a, b) return a:lower() < b:lower() end)
+        out = all
+    end
     G.mnt.list = out
 end
 
@@ -3862,6 +3899,7 @@ function G.mnt_create()
     v.close:bold(true)
     v.random = ffxi_button(new_box(' Random ', 4))
     v.dismount = ffxi_button(new_box(' Dismount ', 4))
+    v.allbtn = ffxi_button(new_box(' All mounts ', 4))
     for i = 1, C.MOUNT_ROWS do
         v.rows[i] = ffxi_text(new_box('', 6))
         local mi = windower.file_exists(C.ICON_DIR .. 'custom/mount.png') and (C.ICON_DIR .. 'custom/mount.png')
@@ -3876,7 +3914,7 @@ end
 
 function G.mnt_show(on)
     local v = G.mnt
-    local all = {v.panel, v.title, v.close, v.random, v.dismount, v.up, v.down, v.info}
+    local all = {v.panel, v.title, v.close, v.random, v.dismount, v.allbtn, v.up, v.down, v.info}
     for _, b in ipairs(v.rows) do all[#all + 1] = b end
     for _, b in ipairs(all) do if on then b:show() else b:hide() end end
     if not on then for _, b in ipairs(v.icons) do b:hide() end end
@@ -3891,19 +3929,23 @@ function G.mnt_draw()
     v.close:pos(x + 352, y - 5)
     v.random:pos(x, y + 30)
     v.dismount:pos(x + 84, y + 30)
+    v.allbtn:text(v.all and ' My mounts ' or ' All mounts ')
+    v.allbtn:pos(x + 186, y + 30)
     local max_scroll = math.max(0, #v.list - C.MOUNT_ROWS)
     v.scroll = math.max(0, math.min(v.scroll, max_scroll))
     for r = 1, C.MOUNT_ROWS do
         local name = v.list[v.scroll + r]
         local ry = y + 62 + (r - 1) * 26
         if name then
-            v.rows[r]:text(string.format('%-38s', name))
+            local have = not v.all or (v.mine and v.mine[name:lower()])
+            v.rows[r]:text(string.format('%-38s', name .. (have and '' or '  (not yet)')))
+            if have then v.rows[r]:color(255, 255, 255) else v.rows[r]:color(130, 130, 130) end
             -- icons/custom/<Mount>.png if you have one, else the general mount icon
             local own = custom_icon(name)
             local def = windower.file_exists(C.ICON_DIR .. 'custom/mount.png') and (C.ICON_DIR .. 'custom/mount.png')
                         or (C.ICON_DIR .. 'mount.png')
             v.icons[r]:path(own or def)
-            v.icons[r]:pos(x, ry) v.icons[r]:show()
+            v.icons[r]:pos(x, ry) v.icons[r]:alpha(have and 255 or 70) v.icons[r]:show()
         else
             v.rows[r]:text(string.format('%-38s', ''))
             v.icons[r]:hide()
@@ -3915,7 +3957,8 @@ function G.mnt_draw()
     v.down:pos(x + 50, by)
     local p = windower.ffxi.get_player()
     local riding = p and p.status == 85
-    v.info:text(string.format('%d mounts%s\nClick to ride. Drag any of these, or Random, to a hotbar.', #v.list, riding and '  (riding)' or ''))
+    local count = v.all and string.format('%d of %d mounts', v.owned or 0, #v.list) or string.format('%d mounts', #v.list)
+    v.info:text(string.format('%s%s\nClick to ride. Drag any of these, or Random, to a hotbar.', count, riding and '  (riding)' or ''))
     v.info:pos(x, by + 26)
 end
 
@@ -3957,8 +4000,12 @@ function G.mnt_mouse(type, x, y, delta)
     end
     if v.up:hover(x, y) then v.scroll = v.scroll - C.MOUNT_ROWS G.mnt_draw() return true end
     if v.down:hover(x, y) then v.scroll = v.scroll + C.MOUNT_ROWS G.mnt_draw() return true end
+    if v.allbtn:hover(x, y) then v.all = not v.all v.scroll = 0 G.mnt_build() G.mnt_draw() return true end
     for r = 1, C.MOUNT_ROWS do
         local name = v.list[v.scroll + r]
+        if name and v.all and not (v.mine and v.mine[name:lower()]) and (v.rows[r]:hover(x, y) or v.icons[r]:hover(x, y)) then
+            return true      -- not unlocked yet: nothing to ride
+        end
         if name and (v.rows[r]:hover(x, y) or v.icons[r]:hover(x, y)) then
             if type == 1 then
                 -- press: drag to a hotbar, or a plain click rides (handled on release)
@@ -5048,6 +5095,381 @@ G.lw_new({
     hint = function() return 'Only currencies you have show here.' end,
 })
 
+---------------------------------------------------------------- Teleport menu
+-- Your warp items and spells in one list, with what's ready. Click to use.
+C.TP_ITEMS = {'Warp Ring', 'Warp Cudgel', 'Instant Warp', 'Instant Retrace', 'Dim. Ring (Holla)',
+              'Dim. Ring (Dem)', 'Dim. Ring (Mea)', 'Nexus Cape', 'Tavnazian Ring', 'Olduum Ring',
+              'Trizek Ring', 'Vocation Ring', 'Facility Ring', 'Caliber Ring', 'Homing Ring', 'Return Ring'}
+C.TP_SPELLS = {'Warp', 'Warp II', 'Retrace', 'Escape', 'Teleport-Holla', 'Teleport-Dem', 'Teleport-Mea',
+               'Teleport-Altep', 'Teleport-Yhoat', 'Teleport-Vahzl', 'Recall-Jugner', 'Recall-Pashh',
+               'Recall-Meriph'}
+C.SLOT_CMD = {[0] = 'main', [1] = 'sub', [2] = 'range', [3] = 'ammo', [4] = 'head', [5] = 'body', [6] = 'hands',
+              [7] = 'legs', [8] = 'feet', [9] = 'neck', [10] = 'waist', [11] = 'ear1', [12] = 'ear2',
+              [13] = 'ring1', [14] = 'ring2', [15] = 'back'}
+G.tp = {}
+
+function G.tp_ids()
+    if not G.tp.ids then
+        local want, ids = {}, {}
+        for _, n in ipairs(C.TP_ITEMS) do want[n:lower()] = true end
+        for id, it in pairs(res.items) do
+            if type(it) == 'table' and it.en and want[it.en:lower()] then ids[id] = it end
+        end
+        G.tp.ids = ids
+    end
+    return G.tp.ids
+end
+
+-- what you have: items in any bag (with charges / time left), spells you know
+function G.tp_scan()
+    local out = {}
+    local ok, ext = pcall(require, 'extdata')
+    local now = os.time()
+    local seen = {}
+    for _, items in pairs(windower.ffxi.get_items() or {}) do
+        if type(items) == 'table' then
+            for k, it in pairs(items) do
+                local r = type(k) == 'number' and type(it) == 'table' and G.tp_ids()[it.id]
+                if r and not seen[it.id] then
+                    seen[it.id] = true
+                    local e = {name = r.en, id = it.id, kind = 'item', where = items}
+                    if ok and ext and it.extdata then
+                        local d_ok, d = pcall(ext.decode, it)
+                        if d_ok and type(d) == 'table' then
+                            e.charges = d.charges_remaining
+                            if d.next_use_time and d.next_use_time > now then e.wait = d.next_use_time - now end
+                        end
+                    end
+                    out[#out + 1] = e
+                end
+            end
+        end
+    end
+    local known = windower.ffxi.get_spells() or {}
+    local recasts = windower.ffxi.get_spell_recasts() or {}
+    for _, n in ipairs(C.TP_SPELLS) do
+        local sp = res.spells:with('en', n)
+        if sp and known[sp.id] then
+            local left = (recasts[sp.recast_id or sp.id] or 0) / 60
+            out[#out + 1] = {name = n, id = sp.id, kind = 'spell', wait = left > 0 and left or nil}
+        end
+    end
+    G.tp.list = out
+    return out
+end
+
+function G.tp_time(sec)
+    sec = math.floor(sec)
+    if sec >= 3600 then return string.format('%dh %02dm', math.floor(sec / 3600), math.floor(sec % 3600 / 60)) end
+    if sec >= 60 then return string.format('%dm %02ds', math.floor(sec / 60), sec % 60) end
+    return sec .. 's'
+end
+
+-- use one: spells are cast; gear is put on, then used once the game allows it
+function G.tp_use(e)
+    if e.kind == 'spell' then C.run('/ma "' .. e.name .. '" <me>') return end
+    local r = res.items[e.id]
+    local slot
+    for sid in pairs((r and r.slots) or {}) do slot = slot or C.SLOT_CMD[sid] end
+    if not slot then C.run('/item "' .. e.name .. '" <me>') return end
+    local delay = (r.cast_delay or 8) + 1
+    msg(string.format('Putting on %s, using it in %ds...', e.name, delay))
+    C.run('/equip ' .. slot .. ' "' .. e.name .. '"')
+    coroutine.schedule(function() C.run('/item "' .. e.name .. '" <me>') end, delay)
+end
+
+G.lw_new({
+    name = 'teleport', title = 'Teleport', pos = 'teleportwin', rows = 16, tabs = {'Teleport'},
+    on_open = function(w) G.tp_scan() end,
+    lines = function(w)
+        local L = {}
+        local list = G.tp.list or G.tp_scan()
+        for _, kind in ipairs({'item', 'spell'}) do
+            local any = false
+            for _, e in ipairs(list) do
+                if e.kind == kind then
+                    if not any then L[#L + 1] = {text = kind == 'item' and 'Items' or 'Spells', header = true} any = true end
+                    local state = e.wait and ('in ' .. G.tp_time(e.wait)) or 'Ready'
+                    if e.charges then state = state .. string.format('  (%d left)', e.charges) end
+                    L[#L + 1] = {text = string.format('  %-24s %s', e.name:sub(1, 24), state), tp = e, dim = e.wait ~= nil}
+                end
+            end
+        end
+        if #L == 0 then L[#L + 1] = {text = 'No warp items or spells found.', dim = true} end
+        return L
+    end,
+    click = function(w, ln, right)
+        if ln.tp and not right then
+            if ln.tp.wait then msg(ln.tp.name .. ' is not ready yet.') else G.tp_use(ln.tp) G.lw_open(w, false) end
+        end
+    end,
+    hint = function(w) return 'Click to use. Gear is put on first, then used.\nTimes update when you reopen this.' end,
+})
+
+---------------------------------------------------------------- Places (content entries + your own pins)
+-- Where things start, with [Find] on the map. Pin your own spots: //hy pin <name>
+-- (or target an NPC and //hy pin to save where they stand).
+C.PLACES = {
+    {'Ambuscade',            'Gorpa-Masorpa',          249, -27.584, 52.565},
+    {'Monstrosity',          "Odyssean Passage",       236, 81.578, -231.082},
+    {'Monstrosity',          "Odyssean Passage",       231, 82.273, 41.176},
+    {'Monstrosity',          "Odyssean Passage",       240, 221.107, 223.535},
+    {"Escha - Zi'Tah",       'Undulating Confluence',  126, -204.531, 75.318},
+    {"Escha - Ru'Aun",       'Undulating Confluence',  25, -48.908, 572.269},
+    {'Dynamis - Bastok',     'Trail Markings',         234, 99, -67},
+    {"Dynamis - San d'Oria", 'Trail Markings',         230, 139, 122},
+    {'Dynamis - Windurst',   'Trail Markings',         239, -216, -94},
+    {'Dynamis - Jeuno',      'Trail Markings',         243, 35, -51},
+    {'Dynamis - Beaucedine', 'Trail Markings',         111, -284, -422},
+    {'Dynamis - Xarcabard',  'Trail Markings',         112, 570, -272},
+    {'Records of Eminence',  'Fhelm Jobeizat',         241, 89.049, -46.195},
+    {'Assault orders',       'Famad',                  50, 134.098, -43.759},
+}
+
+function G.pl_zone(zid) return res.zones[zid] and res.zones[zid].en or ('Zone ' .. zid) end
+
+function G.pl_pins()
+    local who = (windower.ffxi.get_player() or {}).name
+    if not G.pins or G.pins_who ~= who then G.pins = G.fload('pins') G.pins_who = who end
+    return G.pins
+end
+
+function G.pl_pin(args)
+    local info = windower.ffxi.get_info()
+    local name = table.concat(args, ' ')
+    local t = windower.ffxi.get_mob_by_target('t')
+    local spot = (t and name == '' and t.spawn_type ~= 13) and t or windower.ffxi.get_mob_by_target('me')
+    if not (info and spot) then return end
+    if name == '' then name = spot.name or 'Pin' end
+    local l = G.pl_pins()
+    l[#l + 1] = {name = name, zid = info.zone, x = spot.x, y = spot.y}
+    G.fsave('pins', l)
+    msg('Pinned "' .. name .. '" in ' .. G.pl_zone(info.zone) .. '. See it in Places.')
+end
+
+G.lw_new({
+    name = 'places', title = 'Places', pos = 'placeswin', rows = 18, tabs = {'Content', 'My pins'},
+    lines = function(w)
+        local L = {}
+        if w.tab == 'Content' then
+            local last
+            for _, e in ipairs(C.PLACES) do
+                if e[1] ~= last then L[#L + 1] = {text = e[1], header = true} last = e[1] end
+                L[#L + 1] = {text = string.format('  %s, %s  [Find]', e[2], G.pl_zone(e[3])),
+                             loc = {zid = e[3], x = e[4], y = e[5], label = e[2], zone = G.pl_zone(e[3])}}
+            end
+        else
+            for i, e in ipairs(G.pl_pins()) do
+                L[#L + 1] = {text = string.format('%s, %s  [Find]', e.name, G.pl_zone(e.zid)), pi = i,
+                             loc = {zid = e.zid, x = e.x, y = e.y, label = e.name, zone = G.pl_zone(e.zid)}}
+            end
+            if #L == 0 then
+                L[#L + 1] = {text = 'No pins yet.', dim = true}
+                L[#L + 1] = {text = '//hy pin <name> saves where you stand.', dim = true}
+                L[#L + 1] = {text = 'Target an NPC, then //hy pin, to save them.', dim = true}
+            end
+        end
+        return L
+    end,
+    click = function(w, ln, right)
+        if right and ln.pi then
+            table.remove(G.pl_pins(), ln.pi)
+            G.fsave('pins', G.pl_pins())
+        elseif ln.loc and not right then
+            G.rd_set(ln.loc)
+        end
+    end,
+    hint = function(w)
+        return w.tab == 'Content' and 'Click to see the spot on the map.\nPositions come from LandSandBoat.'
+            or 'Click: map. Right-click: delete.\n//hy pin <name> adds one.'
+    end,
+})
+
+---------------------------------------------------------------- backup / restore
+-- One file with everything you set up: bars, keys, settings, gear sets, layouts,
+-- checklist, pins, alarms and tracked quests. Copy it to another PC, then //hy restore.
+C.BACKUP_DIR = windower.addon_path .. 'backups/'
+
+function G.bk_files()
+    local out = {}
+    local function add_dir(rel)
+        for _, n in ipairs(windower.get_dir(windower.addon_path .. rel) or {}) do
+            if n:match('%.lua$') or n:match('%.xml$') then out[#out + 1] = rel .. n end
+        end
+    end
+    add_dir('data/jobs/')
+    for _, n in ipairs(windower.get_dir(C.DATA) or {}) do
+        if n:match('^keys%.lua$') or n:match('^settings%.xml$') or n:match('^alarms%.lua$')
+           or n:match('^gearsets_.*%.lua$') or n:match('^layouts_.*%.lua$') or n:match('^checklist_.*%.lua$')
+           or n:match('^pins_.*%.lua$') or n:match('^tracked_.*%.lua$') then
+            out[#out + 1] = 'data/' .. n
+        elseif not n:find('%.') and windower.dir_exists(C.DATA .. n) and n ~= 'jobs' then
+            add_dir('data/' .. n .. '/')      -- per-character bar folders
+        end
+    end
+    return out
+end
+
+function G.backup()
+    if not windower.dir_exists(C.BACKUP_DIR) then windower.create_dir(C.BACKUP_DIR) end
+    local t = {version = _addon.version, made = os.date('%Y-%m-%d %H:%M'), files = {}}
+    local n = 0
+    for _, rel in ipairs(G.bk_files()) do
+        local f = io.open(windower.addon_path .. rel, 'rb')
+        if f then t.files[rel] = f:read('*a') f:close() n = n + 1 end
+    end
+    local name = 'Hydaelyn_backup_' .. os.date('%Y-%m-%d_%H%M') .. '.lua'
+    local fh = io.open(C.BACKUP_DIR .. name, 'w')
+    if not fh then msg('Could not write the backup.') return end
+    fh:write('-- Hydaelyn backup. Put it in addons/Hydaelyn/backups/ on any PC, then //hy restore\nreturn ' .. G.ser(t) .. '\n')
+    fh:close()
+    msg(string.format('Backed up %d files to backups/%s', n, name))
+end
+
+function G.restore(name)
+    local list = {}
+    for _, n in ipairs(windower.get_dir(C.BACKUP_DIR) or {}) do
+        if n:match('^Hydaelyn_backup_.*%.lua$') then list[#list + 1] = n end
+    end
+    table.sort(list)
+    if #list == 0 then msg('No backups in addons/Hydaelyn/backups/.') return end
+    local pick = list[#list]
+    if name and name ~= '' then
+        pick = nil
+        for _, n in ipairs(list) do if n:find(name, 1, true) then pick = n end end
+        if not pick then msg('No backup matching "' .. name .. '".') return end
+    end
+    local fn = loadfile(C.BACKUP_DIR .. pick)
+    local ok, t = false, nil
+    if fn then ok, t = pcall(fn) end
+    if not ok or type(t) ~= 'table' or type(t.files) ~= 'table' then msg('That backup could not be read.') return end
+    G.backup()   -- keep what you had, just in case
+    local n = 0
+    for rel, text in pairs(t.files) do
+        if type(rel) == 'string' and rel:match('^data/[%w_%-%./ ]+$') and not rel:find('%.%.') then
+            local dir = (windower.addon_path .. rel):match('^(.*/)')
+            if dir and not windower.dir_exists(dir) then windower.create_dir(dir) end
+            local f = io.open(windower.addon_path .. rel, 'wb')
+            if f then f:write(text) f:close() n = n + 1 end
+        end
+    end
+    msg(string.format('Restored %d files from %s. Reloading...', n, pick))
+    windower.send_command('lua r hydaelyn')
+end
+
+---------------------------------------------------------------- warnings (low HP, buffs wearing off)
+G.wn = {hp_low = false, warned = {}}
+
+function G.wn_tick()
+    local p = windower.ffxi.get_player()
+    if not p or not visible then return end
+    local function alert(text, r, g, b)
+        G.big(text, 3, r, g, b)
+        if windower.play_sound and windower.file_exists(C.ICON_DIR .. 'warn.wav') then
+            windower.play_sound(C.ICON_DIR .. 'warn.wav')
+        end
+    end
+    local lim = tonumber(settings.warn_hp) or 0
+    local hpp = p.vitals and p.vitals.hpp or 100
+    if lim > 0 and hpp > 0 and hpp < lim then
+        if not G.wn.hp_low then G.wn.hp_low = true alert('LOW HP  ' .. hpp .. '%', 255, 90, 90) end
+    elseif hpp >= lim + 5 then
+        G.wn.hp_low = false
+    end
+    local watch = {}
+    for n in tostring(settings.warn_buffs or ''):gmatch('[^,]+') do
+        n = n:gsub('^%s+', ''):gsub('%s+$', ''):lower()
+        if n ~= '' then watch[n] = true end
+    end
+    local now = os.time()
+    for _, e in ipairs(G.ms.ends or {}) do
+        local b = res.buffs[e.id]
+        local nm = b and b.en
+        if nm and watch[nm:lower()] and e.ends then
+            local left = e.ends - now
+            local key = e.id .. ':' .. math.floor(e.ends)
+            if left > 0 and left <= 10 and not G.wn.warned[key] then
+                G.wn.warned[key] = true
+                alert(nm .. ' wearing off', 255, 220, 120)
+            end
+        end
+    end
+end
+
+---------------------------------------------------------------- import FFXI macros
+-- //hy import <book> <set>: your Ctrl macros go on bar 3, Alt macros on bar 4.
+function G.mc_user_dir()
+    local base = (windower.ffxi_path or '') .. 'USER/'
+    local p = windower.ffxi.get_player()
+    if p and p.id then
+        for _, f in ipairs({string.format('%x', p.id), string.format('%X', p.id)}) do
+            if windower.dir_exists(base .. f) then return base .. f .. '/' end
+        end
+    end
+    local dirs = {}
+    for _, n in ipairs(windower.get_dir(base) or {}) do
+        if windower.dir_exists(base .. n) and windower.file_exists(base .. n .. '/mcr.dat') then dirs[#dirs + 1] = n end
+    end
+    if #dirs == 1 then return base .. dirs[1] .. '/' end
+    return nil, dirs
+end
+
+function G.mc_line(raw)
+    local s = raw
+    if windower.convert_auto_trans then
+        local ok, t = pcall(windower.convert_auto_trans, s)
+        if ok and t then s = t end
+    end
+    s = s:gsub('[{]([^}]*)[}]', '"%1"')          -- auto-translate phrases become "Name"
+    s = s:gsub('\239\39(.-)\239\40', '"%1"')   -- same, with the game's bracket marks
+    s = s:gsub('[%z\1-\31\127-\255]', '')
+    s = s:gsub('^%s+', ''):gsub('%s+$', '')
+    if s:lower():sub(1, 9) == '/console ' then s = '//' .. s:sub(10) end
+    return s
+end
+
+function G.mc_import(args)
+    local book, set = tonumber(args[1]), tonumber(args[2])
+    if not book or not set or book < 1 or book > 20 or set < 1 or set > 10 then
+        msg('//hy import <book 1-20> <set 1-10>   (Ctrl macros go on bar 3, Alt on bar 4)')
+        return
+    end
+    local dir, dirs = G.mc_user_dir()
+    if not dir then
+        msg('Could not find your FFXI macro folder' .. (dirs and #dirs > 1 and ' (more than one character folder)' or '') .. '.')
+        return
+    end
+    local idx = (book - 1) * 10 + (set - 1)
+    local file = dir .. (idx == 0 and 'mcr.dat' or ('mcr' .. idx .. '.dat'))
+    local f = io.open(file, 'rb')
+    if not f then msg('No macro file for book ' .. book .. ' set ' .. set .. '.') return end
+    local data = f:read('*a')
+    f:close()
+    if #data < 24 + 20 * 380 then msg('That macro file looks empty.') return end
+    G.backup()
+    local count = 0
+    for m = 0, 19 do
+        local base = 24 + m * 380
+        local lines = {}
+        for l = 0, 5 do
+            local raw = data:sub(base + 4 + l * 61 + 1, base + 4 + (l + 1) * 61):match('^([^%z]*)')
+            local s = raw and G.mc_line(raw) or ''
+            if s ~= '' then lines[#lines + 1] = s end
+        end
+        local name = G.mc_line((data:sub(base + 370 + 1, base + 380):match('^([^%z]*)')) or '')
+        local b, i = m < 10 and 3 or 4, m % 10 + 1
+        bars[b] = bars[b] or {}
+        for k = 1, 10 do bars[b][k] = bars[b][k] or {} end
+        if #lines > 0 then
+            bars[b][i] = {label = (name ~= '' and name or ('M' .. (m % 10 + 1))):sub(1, 8), cmd = table.concat(lines, ' | ')}
+            count = count + 1
+        end
+    end
+    save_bars()
+    refresh()
+    msg(string.format('Imported %d macros from book %d set %d (Ctrl -> bar 3, Alt -> bar 4). A backup was made first.', count, book, set))
+end
+
 ---------------------------------------------------------------- Crafting log
 -- Recipes by craft and level (data/recipes.lua). Click a recipe to see what goes in
 -- and how many of each you have. //hy craft <text> searches every craft.
@@ -5783,6 +6205,8 @@ C.MENU = {
     {name = 'Currency',    short = 'Currency', icon = 'currency',  cmd = '//hy currency', src = 'currency'},
     {name = 'Emotes',      short = 'Emotes',   icon = 'emotes',    cmd = '//hy emotes',   src = 'emotes'},
     {name = 'Crafting Log', short = 'Crafting', icon = 'crafting', cmd = '//hy craft',    src = 'crafting'},
+    {name = 'Teleport',    short = 'Teleport', icon = 'teleport',  cmd = '//hy teleport', src = 'teleport'},
+    {name = 'Places',      short = 'Places',   icon = 'places',    cmd = '//hy places',   src = 'places'},
     {name = 'Editor',      short = 'Editor',   icon = 'editor',    cmd = '//hy edit',     src = 'editor'},
     {name = 'Options',     short = 'Options',  icon = 'options',   cmd = '//hy options',  src = 'options'},
 }
@@ -5954,6 +6378,19 @@ C.WIN_HELP = {
         'Gil and every point currency you have.',
         'It asks the game for your points when it opens.',
     },
+    teleport = {
+        'Teleport',
+        'Your warp items and spells, and when each is ready.',
+        'Click to use. Rings and capes are put on first,',
+        'then used once the game allows it.',
+    },
+    places = {
+        'Places',
+        'Content: where things start. Click for the map.',
+        'My pins: //hy pin <name> saves where you stand.',
+        '         Target an NPC, then //hy pin, to save them.',
+        '         Right-click a pin to delete it.',
+    },
     craft = {
         'Crafting Log',
         'Tabs: WW Wood, SMT Smith, GSM Gold, CLT Cloth,',
@@ -6042,7 +6479,8 @@ local ghost = nil                          -- label that follows the mouse while
 
 ---------------------------------------------------------------- window layers
 -- the window you open or click comes to the front
-LAYER.order = {'editor', 'options', 'items', 'char', 'mount', 'journal', 'timers', 'currency', 'emotes', 'craft'}   -- last = front
+LAYER.order = {'editor', 'options', 'items', 'char', 'mount', 'journal', 'timers', 'currency', 'emotes', 'craft',
+               'teleport', 'places'}   -- last = front
 LAYER.objs = {}
 LAYER.wins = {
     editor  = {create = create_editor,  show = editor_show,  draw = draw_editor,
@@ -6058,7 +6496,7 @@ LAYER.wins = {
     journal = {create = G.jr_create,    show = G.jr_show,    draw = G.jr_draw,
                is_open = function() return G.jr.open end, panel = function() return G.jr.panel end},
 }
-for _, n in ipairs({'timers', 'currency', 'emotes', 'craft'}) do
+for _, n in ipairs({'timers', 'currency', 'emotes', 'craft', 'teleport', 'places'}) do
     local w = G.lw[n]
     LAYER.wins[n] = {create = function() G.lw_create(w) end, show = function(on) G.lw_show(w, on) end,
                      draw = function() G.lw_draw(w) end, is_open = function() return w.open end,
@@ -6101,7 +6539,7 @@ end
 -- each open window's box on screen (panel = 400x520, drawn 10px up-left of its spot)
 LAYER.pos = {editor = 'editor', options = 'options', items = 'items', char = 'charwin', mount = 'mountwin',
              journal = 'journalwin', timers = 'timerswin', currency = 'currencywin', emotes = 'emoteswin',
-             craft = 'craftwin'}
+             craft = 'craftwin', teleport = 'teleportwin', places = 'placeswin'}
 function LAYER.occlude()
     local ok, err = pcall(LAYER.occlude_now)
     if not ok and not LAYER.warned then
@@ -6863,6 +7301,10 @@ C.HELP = {
     '//hy todo daily|weekly <text> - add to your checklist (Timers window)',
     '//hy craft [text] - crafting log, or search recipes',
     '//hy fit - pull boxes that are off the screen back into view',
+    '//hy teleport | //hy places | //hy pin [name] - warps, content spots, your pins',
+    '//hy backup | //hy restore [name] - save or bring back all your setup',
+    '//hy import <book> <set> - FFXI macros to bars 3 (Ctrl) and 4 (Alt)',
+    '//hy warn hp <pct> | //hy warn buffs Refresh,Haste - warnings',
     '//hy edit  - open or close the editor (drag actions onto slots, drag slots to swap)',
     '//hy options  - keys, bars, targeting and extras in one window (or press O)',
     '//hy focus  - focus your target (F) | //hy hideui  - hide everything (Scroll Lock)',
@@ -6924,6 +7366,27 @@ windower.register_event('addon command', function(cmd, ...)
     elseif cmd == 'timers' or cmd == 'currency' or cmd == 'emotes' then
         local w = G.lw[cmd]
         G.lw_open(w, not w.open)
+    elseif cmd == 'teleport' or cmd == 'tp' or cmd == 'places' then
+        local w = G.lw[cmd == 'places' and 'places' or 'teleport']
+        G.lw_open(w, not w.open)
+    elseif cmd == 'pin' then
+        G.pl_pin(args)
+        G.lw.places.tab = 'My pins'
+        if G.lw.places.open then G.lw_draw(G.lw.places) end
+    elseif cmd == 'backup' then
+        G.backup()
+    elseif cmd == 'restore' then
+        G.restore(table.concat(args, ' '))
+    elseif cmd == 'import' then
+        G.mc_import(args)
+    elseif cmd == 'warn' then
+        local sub = args[1] and args[1]:lower()
+        if sub == 'hp' then settings.warn_hp = tonumber(args[2]) or 0
+        elseif sub == 'buffs' then settings.warn_buffs = table.concat(args, ' ', 2)
+        else msg('//hy warn hp <percent, 0 = off>  |  //hy warn buffs Refresh,Haste  (now: HP ' ..
+                 tostring(settings.warn_hp) .. '%, buffs: ' .. tostring(settings.warn_buffs) .. ')') return end
+        config.save(settings)
+        msg('Warnings: HP below ' .. tostring(settings.warn_hp) .. '%, buffs: ' .. (settings.warn_buffs ~= '' and settings.warn_buffs or 'off'))
     elseif cmd == 'craft' or cmd == 'crafting' then
         local w = G.lw.craft
         if #args > 0 then
@@ -7385,6 +7848,7 @@ local function loop()
         if loop_n % 6 == 0 then update_enemies() end
         if loop_n % 10 == 0 then G.update_gauge() G.update_cd() end
         if loop_n % 4 == 0 then pcall(G.ms_draw) pcall(G.pb_draw) end
+        if loop_n % 10 == 5 then pcall(G.wn_tick) end
         LAYER.occlude()
         if G.inv.open and loop_n % 60 == 0 then G.inv_build() G.inv_draw() end
         if G.char.open and loop_n % 20 == 0 then G.char_draw() end

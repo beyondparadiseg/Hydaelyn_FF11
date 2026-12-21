@@ -1,4 +1,4 @@
-# Hydaelyn v3.18.1
+# Hydaelyn v3.19.0
 
 FFXIV-style hotbars, Tab targeting and combat UI for Windower 4. By Rain. (Formerly TabBar. `//tb` still works as a short command.)
 
@@ -85,6 +85,7 @@ Own bars per sub job (Options > Bars, on by default): the first time you play a 
 - `//hy mount` opens the mount guide: every mount you own.
 - Click a mount to ride it. Drag it onto a hotbar slot to keep it there.
 - **Random** picks one of your mounts. **Dismount** gets off. Drag either onto a hotbar slot to keep it there.
+- **All mounts** shows every mount in the game, with the ones you don't have yet grayed out. Click **My mounts** to go back.
 - The editor's Basic tab has Mount Roulette and Dismount buttons. Give Mount Roulette its own picture with `icons/custom/Mount Roulette.png`.
 - Mount pictures: `icons/custom/<Mount>.png` (e.g. `Raptor.png`) shows on that mount's button and in the window. `tools\get_mount_icons.bat` downloads them from BG-Wiki (personal use only).
 - `//hy mount random`, `//hy mount off`, `//hy mount Raptor` work from chat or macros.
@@ -112,6 +113,22 @@ A thin bar like FFXIV's: EXP to next level below 99; at 99 it shows Limit Points
 - **Times**: Vana'diel time, day and moon, and countdowns to the daily reset (Japan midnight) and the weekly reset (Monday, Japan time: RoE weekly, Sparks and Accolade limits, Conquest tally).
 - **Alarms**: `//hy alarm 20:00 Check the AH` (your clock, every day), `//hy alarm in 10m Boat` (once), `//hy alarm vana 06:00 Shop opens` (Vana'diel time, every day). When one goes off you get a chime, a chat line and a big message. Right-click one in the list to delete it, or `//hy alarm clear`.
 - **Checklist**: your own daily and weekly to-dos. `//hy todo daily Login points`, `//hy todo weekly Ambuscade`. Click to tick, right-click to delete. Ticks clear at the daily or weekly reset.
+
+## Teleport (`//hy teleport`)
+Your warp items (Warp Ring, Dim. rings, Nexus Cape...) and warp spells, with which are ready and how long the rest have. Click to use: rings and capes are put on first, then used once the game allows it.
+
+## Places (`//hy places`)
+- **Content**: where Ambuscade, Dynamis, Escha, Monstrosity and more start. Click to see the spot on the map. Positions come from LandSandBoat.
+- **My pins**: `//hy pin <name>` saves where you stand. Target an NPC and `//hy pin` to save them. Right-click a pin to delete it.
+
+## Backup and restore
+`//hy backup` saves your bars, keys, settings, gear sets, layouts, checklist, pins, alarms and tracked quests into one file in `backups/`. Copy that file into `backups/` on another PC and type `//hy restore`. Restore makes a backup of what you had first.
+
+## Warnings
+A sound and big text when your HP drops low, and 10 seconds before a buff you care about wears off. Options > Extras > Low HP warning / Buff warnings, or `//hy warn hp 30` and `//hy warn buffs Refresh,Haste,Protect`.
+
+## Import FFXI macros
+`//hy import <book> <set>` puts that macro set's Ctrl macros on bar 3 and Alt macros on bar 4, for your current job. Multi-line macros keep every line. A backup is made first.
 
 ## Crafting log (`//hy craft`)
 Every recipe by craft (WW, SMT, GSM, CLT, LTH, BON, ALC, CUL) and level. `+` means you have everything for it. Click a recipe for its crystal and ingredients, with how many you have. `//hy craft <text>` searches every craft; right-click clears the search. Recipe data comes from LandSandBoat.
@@ -145,7 +162,7 @@ Click to emote with no chat text, right-click for the normal emote with text, or
 - Everything hides while zoning and in cutscenes.
 
 ## Menu bar
-A row of buttons (like FFXIV's main menu) for Character, Journal, Item Search, Mounts, My map, Timers, Currency, Emotes, Crafting Log, Editor and Options.
+A row of buttons (like FFXIV's main menu) for Character, Journal, Item Search, Mounts, My map, Timers, Currency, Emotes, Crafting Log, Teleport, Places, Editor and Options.
 - Click a button to open that window. Hover to see its name and key.
 - Drag a button onto a hotbar slot to keep it there. The Editor's Basic tab has them too ("Open Journal"...).
 - Move it by its `::` grip (or in Move mode). Turn it off in Options > Extras > Menu bar.
