@@ -1,6 +1,6 @@
 _addon.name = 'Hydaelyn'
 _addon.author = 'Rain'
-_addon.version = '3.17.4'
+_addon.version = '3.18.0'
 _addon.commands = {'hydaelyn', 'hy', 'tb'}
 
 -- FFXIV-style hotbars, Tab targeting and cast bar for Windower 4.
@@ -100,9 +100,15 @@ local defaults = {
     quest_tracker = true,
     theme   = 'dark',
     timerswin = {x = 560, y = 160}, currencywin = {x = 600, y = 160}, emoteswin = {x = 640, y = 160},
+    craftwin = {x = 680, y = 160},
     exp_bar = true,
     menu_bar = true,                  -- FFXIV-style menu buttons
-    menubar = {x = 1180, y = 1032},                   -- FFXIV-style experience bar
+    menubar = {x = 1180, y = 1032},
+    my_status = true,                 -- your own buffs/debuffs with timers
+    mystat  = {x = 1400, y = 60},
+    pet_bar = true,                   -- pet commands, shown only with a pet out
+    petbar  = {x = 600, y = 880},
+    -- FFXIV-style experience bar
     expbar  = {x = 760, y = 1040},
     exp_w   = 400,  -- 'dark' (FFXIV style) or 'blue' (FFXI style)
     jr_closed = {},   -- quest areas folded shut in the Journal
@@ -689,6 +695,7 @@ local function parse_action(v)
     if low == 'timers' then return {kind = 'cmd', cmd = '//hy timers'} end
     if low == 'currency' then return {kind = 'cmd', cmd = '//hy currency'} end
     if low == 'emotes' then return {kind = 'cmd', cmd = '//hy emotes'} end
+    if low == 'crafting' or low == 'crafting log' then return {kind = 'cmd', cmd = '//hy craft'} end
     if low == 'countdown' then return {kind = 'cmd', cmd = '//hy countdown 10'} end
     if s:sub(1, 1) == '/' then return {kind = 'cmd', cmd = s} end
     return nil
@@ -2393,7 +2400,7 @@ local function update_target()
         info = 'Unclaimed'
     end
     local tt = mob_target[t.id] and windower.ffxi.get_mob_by_id(mob_target[t.id])
-    if tt and tt.name then info = info .. '   > ' .. tt.name end
+    if tt and tt.name then info = info .. '   > ' .. tt.name .. (tt.hpp and (' ' .. tt.hpp .. '%') or '') end
     tgt.info:text(info)
     target_show(true)
 
@@ -2820,6 +2827,7 @@ for _, a in ipairs({
     {label = 'Timers',          src = 'timers'},
     {label = 'Currency',        src = 'currency'},
     {label = 'Emotes',          src = 'emotes'},
+    {label = 'Crafting log',    src = 'crafting'},
     {label = 'Pull countdown',  src = 'countdown'},
     {label = 'Mark target 1',   src = '//hy mark 1'},
     {label = 'Mark target 2',   src = '//hy mark 2'},
@@ -2932,6 +2940,10 @@ local OPT_ITEMS = {
              if n > 900 then n = 240 end
              settings.map_size = n config.save(settings) G.rd_draw()
          end},
+        {label = 'Your status + timers', value = onoff('my_status'),
+         change = function() settings.my_status = not settings.my_status config.save(settings) G.ms_draw() end},
+        {label = 'Pet bar',              value = onoff('pet_bar'),
+         change = function() settings.pet_bar = not settings.pet_bar config.save(settings) G.pb_draw() end},
         {label = 'Menu bar',             value = onoff('menu_bar'),
          change = function() settings.menu_bar = not settings.menu_bar config.save(settings) G.mb_draw() end},
         {label = 'Experience bar',       value = onoff('exp_bar'),
@@ -2968,6 +2980,13 @@ local OPT_ITEMS = {
         {label = 'Move boxes (all)',
          value = function() return G.moving and 'Moving' or 'Click' end,
          change = function() G.set_move(not G.moving) end},
+        {label = 'Save layout',
+         value = function() return (settings.layout and settings.layout ~= '') and settings.layout:sub(1, 12) or 'Click' end,
+         change = function() G.ly_cmd({'save', settings.layout or ''}) end},
+        {label = 'Save as new layout',   value = function() return 'Click' end,
+         change = function() G.ly_cmd({'save'}) end},
+        {label = 'Switch layout',        value = function() return 'Next' end,
+         change = function() G.ly_cmd({'next'}) end},
         {label = 'Show cast bar to move it',
          value = function() return cast.testing and 'Shown' or 'Click' end,
          change = function()
@@ -2989,9 +3008,9 @@ C.OPT_SECTIONS = {
         {'Hotbars', {'Cooldown timers', 'Gray out unusable', 'Glow on missing buffs', 'WS ready / chain glow',
                      'Queue during casts', 'Queue wait after cast', 'Fade out of combat', 'Faded bars show'}},
         {'Target and enemies', {'Target bar', 'Enemy list', 'Focus bar', 'Enemy cast bar', 'Damage numbers'}},
-        {'Your info', {'Cast bar', 'Job gauge + SP ready', 'Cooldown list', 'Menu bar', 'Experience bar', 'Quest tracker'}},
+        {'Your info', {'Cast bar', 'Your status + timers', 'Pet bar', 'Job gauge + SP ready', 'Cooldown list', 'Menu bar', 'Experience bar', 'Quest tracker'}},
         {'Look', {'Look', 'Job/status icon packs', 'Hide my name', 'Find map size'}},
-        {'Moving boxes', {'Move boxes (all)', 'Show cast bar to move it'}},
+        {'Moving boxes', {'Move boxes (all)', 'Show cast bar to move it', 'Save layout', 'Save as new layout', 'Switch layout'}},
     },
 }
 for tab, secs in pairs(C.OPT_SECTIONS) do
@@ -3497,7 +3516,7 @@ C.CHAR_LEFT  = {{'main', 'Main'}, {'range', 'Ranged'}, {'head', 'Head'}, {'body'
                 {'hands', 'Hands'}, {'waist', 'Waist'}, {'legs', 'Legs'}, {'feet', 'Feet'}}
 C.CHAR_RIGHT = {{'sub', 'Sub'}, {'ammo', 'Ammo'}, {'neck', 'Neck'}, {'left_ear', 'Ear 1'},
                 {'right_ear', 'Ear 2'}, {'left_ring', 'Ring 1'}, {'right_ring', 'Ring 2'}, {'back', 'Back'}}
-C.CHAR_TABS = {'Gear', 'Stats', 'Jobs'}
+C.CHAR_TABS = {'Gear', 'Stats', 'Jobs', 'Sets'}
 C.JOB_ORDER = {'WAR', 'MNK', 'WHM', 'BLM', 'RDM', 'THF', 'PLD', 'DRK', 'BST', 'BRD', 'RNG',
                'SAM', 'NIN', 'DRG', 'SMN', 'BLU', 'COR', 'PUP', 'DNC', 'SCH', 'GEO', 'RUN'}
 G.char = {open = false, tab = 'Gear', slots = {}, stats = nil, tabs = {}}
@@ -3582,6 +3601,9 @@ function G.char_create()
     v.center:bg_alpha(0)
     v.body = ffxi_text(new_box('', 4))
     v.body:bg_alpha(0)
+    v.gs_save = ffxi_button(new_box(' Save what I wear ', 4))
+    v.gs_rows = {}
+    for i = 1, C.GS_ROWS do v.gs_rows[i] = ffxi_button(new_box('', 4)) end
 end
 
 function G.char_show(on)
@@ -3592,7 +3614,7 @@ function G.char_show(on)
     for _, sl in pairs(v.slots) do
         if not on then sl.bg:hide() sl.frame:hide() sl.icon:hide() sl.label:hide() end
     end
-    if not on then G.char_emblem(v.emain) G.char_emblem(v.esub) end
+    if not on then G.char_emblem(v.emain) G.char_emblem(v.esub) G.gs_hide() end
 end
 
 -- job emblem from XivParty's icons; hidden when XivParty isn't installed
@@ -3634,6 +3656,7 @@ function G.char_draw()
     end
 
     local gear_tab = v.tab == 'Gear'
+    if v.tab ~= 'Sets' then G.gs_hide() end
     -- gear grid: two columns of 8, info in the middle
     local gear = gear_tab and G.char_gear() or {}
     v.gear = gear
@@ -3695,6 +3718,10 @@ function G.char_draw()
         v.body:text(head)
         v.body:pos(x, y + 436)
         v.body:show()
+    elseif v.tab == 'Sets' then
+        v.center:hide()
+        G.char_emblem(v.emain) G.char_emblem(v.esub)
+        G.gs_draw(x, y)
     else
         v.center:hide()
         G.char_emblem(v.emain, p.main_job, x + 286, y + 60)
@@ -3782,6 +3809,7 @@ function G.char_mouse(type, x, y, delta)
     for i, t in ipairs(C.CHAR_TABS) do
         if v.tabs[i]:hover(x, y) then v.tab = t G.char_draw() return true end
     end
+    if G.gs_mouse(type, x, y) then return true end
     return v.panel:hover(x, y)
 end
 
@@ -4839,7 +4867,7 @@ end
 
 ---------------------------------------------------------------- Timers window
 G.lw_new({
-    name = 'timers', title = 'Timers', pos = 'timerswin', rows = 18, tabs = {'Times', 'Alarms'},
+    name = 'timers', title = 'Timers', pos = 'timerswin', rows = 18, tabs = {'Times', 'Alarms', 'Checklist'},
     lines = function(w)
         local L = {}
         if w.tab == 'Times' then
@@ -4855,6 +4883,26 @@ G.lw_new({
             L[#L + 1] = {text = '    limits, Conquest tally', dim = true}
             L[#L + 1] = {text = 'Your time', header = true}
             L[#L + 1] = {text = '  ' .. os.date('%A %H:%M')}
+        elseif w.tab == 'Checklist' then
+            local list = G.ck_list()
+            for _, kind in ipairs({'daily', 'weekly'}) do
+                local any = false
+                for i, e in ipairs(list) do
+                    if e.kind == kind then
+                        if not any then
+                            L[#L + 1] = {text = kind == 'daily' and 'Daily' or 'Weekly', header = true}
+                            any = true
+                        end
+                        local done = G.ck_done(e)
+                        L[#L + 1] = {text = (done and '  [x] ' or '  [ ] ') .. e.text, ci = i, dim = done}
+                    end
+                end
+            end
+            if #list == 0 then
+                L[#L + 1] = {text = 'Nothing on your list yet.', dim = true}
+                L[#L + 1] = {text = '//hy todo daily Login points', dim = true}
+                L[#L + 1] = {text = '//hy todo weekly Ambuscade', dim = true}
+            end
         else
             local list = G.al_list()
             for i, e in ipairs(list) do
@@ -4872,12 +4920,97 @@ G.lw_new({
     end,
     click = function(w, ln, right)
         if ln.ai and right then table.remove(G.al_list(), ln.ai) G.al_save() end
+        if ln.ci then
+            local l = G.ck_list()
+            local e = l[ln.ci]
+            if right then table.remove(l, ln.ci)
+            elseif e then e.done = (not G.ck_done(e)) and os.time() or nil end
+            G.fsave('checklist', l)
+        end
     end,
     hint = function(w)
+        if w.tab == 'Checklist' then return 'Click to tick, right-click to delete.\n//hy todo daily|weekly <text> adds one.' end
         return w.tab == 'Alarms' and 'Right-click an alarm to delete it.\n//hy alarm ... adds one.'
             or 'Resets are in Japan time (UTC+9).'
     end,
 })
+
+---------------------------------------------------------------- small save files (per character)
+-- write a plain Lua table to data/<base>_<Character>.lua and read it back
+function G.ser(v, ind)
+    ind = ind or ''
+    local t = type(v)
+    if t == 'number' or t == 'boolean' then return tostring(v) end
+    if t == 'string' then return string.format('%q', v) end
+    if t ~= 'table' then return 'nil' end
+    local L, n = {'{'}, #v
+    for i = 1, n do L[#L + 1] = ind .. '    ' .. G.ser(v[i], ind .. '    ') .. ',' end
+    local keys = {}
+    for k in pairs(v) do if type(k) == 'string' then keys[#keys + 1] = k end end
+    table.sort(keys)
+    for _, k in ipairs(keys) do
+        L[#L + 1] = ind .. '    [' .. string.format('%q', k) .. '] = ' .. G.ser(v[k], ind .. '    ') .. ','
+    end
+    L[#L + 1] = ind .. '}'
+    return table.concat(L, '\n')
+end
+
+function G.cfile(base)
+    local p = windower.ffxi.get_player()
+    return C.DATA .. base .. '_' .. (p and p.name or 'unknown') .. '.lua'
+end
+
+function G.fload(base)
+    local f = G.cfile(base)
+    if windower.file_exists(f) then
+        local fn = loadfile(f)
+        local ok, t = false, nil
+        if fn then ok, t = pcall(fn) end
+        if ok and type(t) == 'table' then return t end
+    end
+    return {}
+end
+
+function G.fsave(base, t)
+    local fh = io.open(G.cfile(base), 'w')
+    if fh then fh:write('-- Hydaelyn ' .. base .. '\nreturn ' .. G.ser(t) .. '\n') fh:close() end
+end
+
+---------------------------------------------------------------- checklist (daily / weekly)
+-- Your own to-do list in the Timers window. Ticks clear themselves at the daily or
+-- weekly reset (Japan midnight; weekly on Monday).
+function G.ck_list()
+    if not G.ck or G.ck_who ~= (windower.ffxi.get_player() or {}).name then
+        G.ck = G.fload('checklist')
+        G.ck_who = (windower.ffxi.get_player() or {}).name
+    end
+    return G.ck
+end
+
+function G.ck_last_reset(kind)
+    local now = os.time()
+    if kind == 'weekly' then return now - (7 * 86400 - G.tm_next(2)) end
+    return now - (86400 - G.tm_next())
+end
+
+function G.ck_done(e) return e.done and e.done >= G.ck_last_reset(e.kind) end
+
+function G.ck_add(args)
+    local kind = args[1] and args[1]:lower()
+    if kind ~= 'daily' and kind ~= 'weekly' then
+        msg('//hy todo daily <text>  or  //hy todo weekly <text>')
+        return
+    end
+    local text = table.concat(args, ' ', 2)
+    if text == '' then msg('Add some text, like: //hy todo weekly Ambuscade') return end
+    local l = G.ck_list()
+    l[#l + 1] = {kind = kind, text = text}
+    G.fsave('checklist', l)
+    msg('Added ' .. kind .. ': ' .. text)
+    local w = G.lw.timers
+    w.tab = 'Checklist'
+    if w.open then G.lw_draw(w) else G.lw_open(w, true) end
+end
 
 ---------------------------------------------------------------- Currency window
 G.cur = {data = {}}
@@ -4913,6 +5046,122 @@ G.lw_new({
         return L
     end,
     hint = function() return 'Only currencies you have show here.' end,
+})
+
+---------------------------------------------------------------- Crafting log
+-- Recipes by craft and level (data/recipes.lua). Click a recipe to see what goes in
+-- and how many of each you have. //hy craft <text> searches every craft.
+C.CRAFTS = {{'WW', 'Woodworking', 'woodworking'}, {'SMT', 'Smithing', 'smithing'},
+            {'GSM', 'Goldsmithing', 'goldsmithing'}, {'CLT', 'Clothcraft', 'clothcraft'},
+            {'LTH', 'Leathercraft', 'leathercraft'}, {'BON', 'Bonecraft', 'bonecraft'},
+            {'ALC', 'Alchemy', 'alchemy'}, {'CUL', 'Cooking', 'cooking'}}
+G.cr = {}
+
+function G.cr_data()
+    if not G.cr.list then
+        local f = C.DATA .. 'recipes.lua'
+        local fn = windower.file_exists(f) and loadfile(f)
+        local ok, t = false, nil
+        if fn then ok, t = pcall(fn) end
+        G.cr.list = (ok and type(t) == 'table') and t or {}
+        for _, r in ipairs(G.cr.list) do
+            local best, lv = 1, 0
+            for i = 1, 8 do if (r.l[i] or 0) > lv then best, lv = i, r.l[i] end end
+            r.main, r.lv = best, lv
+        end
+        table.sort(G.cr.list, function(a, b)
+            if a.lv ~= b.lv then return a.lv < b.lv end
+            return a.n < b.n
+        end)
+    end
+    return G.cr.list
+end
+
+-- how many of each item you carry, in every bag
+function G.cr_count()
+    local have = {}
+    for _, items in pairs(windower.ffxi.get_items() or {}) do
+        if type(items) == 'table' then
+            for k, it in pairs(items) do
+                if type(k) == 'number' and type(it) == 'table' and it.id and it.id > 0 then
+                    have[it.id] = (have[it.id] or 0) + (it.count or 1)
+                end
+            end
+        end
+    end
+    G.cr.have = have
+end
+
+function G.cr_item(id) return res.items[id] and res.items[id].en or ('item ' .. id) end
+
+function G.cr_can(r)
+    local need = {}
+    for _, id in ipairs(r.i) do need[id] = (need[id] or 0) + 1 end
+    need[r.x] = (need[r.x] or 0) + 1
+    for id, n in pairs(need) do if (G.cr.have[id] or 0) < n then return false end end
+    return true
+end
+
+G.lw_new({
+    name = 'craft', title = 'Crafting Log', pos = 'craftwin', rows = 18,
+    tabs = {'WW', 'SMT', 'GSM', 'CLT', 'LTH', 'BON', 'ALC', 'CUL'},
+    on_open = function(w) G.cr_count() end,
+    lines = function(w)
+        local L = {}
+        if not G.cr.have then G.cr_count() end
+        local ci
+        for i, c in ipairs(C.CRAFTS) do if c[1] == w.tab then ci = i end end
+        local f = w.filter and w.filter:lower()
+        for idx, r in ipairs(G.cr_data()) do
+            if (f and r.n:lower():find(f, 1, true)) or (not f and r.main == ci) then
+                local can = G.cr_can(r)
+                local tag = f and (C.CRAFTS[r.main][1] .. ' ') or ''
+                local q = r.q > 1 and (' x' .. r.q) or ''
+                L[#L + 1] = {text = string.format('%s%-3d %s%s%s', tag, r.lv, r.n, q, can and '  +' or ''), ri = idx}
+                if w.sel == idx then
+                    L[#L + 1] = {text = string.format('    %-28s 1  have %d', G.cr_item(r.x):sub(1, 28), G.cr.have[r.x] or 0), dim = true, ri = idx}
+                    local cnt, order = {}, {}
+                    for _, id in ipairs(r.i) do
+                        if not cnt[id] then order[#order + 1] = id end
+                        cnt[id] = (cnt[id] or 0) + 1
+                    end
+                    for _, id in ipairs(order) do
+                        L[#L + 1] = {text = string.format('    %-28s %d  have %d', G.cr_item(id):sub(1, 28), cnt[id], G.cr.have[id] or 0),
+                                     dim = (G.cr.have[id] or 0) >= cnt[id], ri = idx}
+                    end
+                    local sub = {}
+                    for i = 1, 8 do
+                        if i ~= r.main and (r.l[i] or 0) > 0 then sub[#sub + 1] = C.CRAFTS[i][1] .. ' ' .. r.l[i] end
+                    end
+                    if #sub > 0 then L[#L + 1] = {text = '    Also needs ' .. table.concat(sub, ', '), dim = true, ri = idx} end
+                    if r.k then
+                        local ki = res.key_items[r.k]
+                        L[#L + 1] = {text = '    Needs ' .. (ki and ki.en or 'a key item'), dim = true, ri = idx}
+                    end
+                end
+            end
+        end
+        if #L == 0 then L[#L + 1] = {text = f and ('Nothing matches "' .. w.filter .. '".') or 'No recipes found.', dim = true} end
+        return L
+    end,
+    click = function(w, ln, right)
+        if right then w.filter = nil w.sel = nil w.scroll = 0 return end
+        if ln.ri then w.sel = (w.sel ~= ln.ri) and ln.ri or nil end
+    end,
+    hint = function(w)
+        if w.filter then return 'Search: ' .. w.filter .. '  (right-click to clear)\n+ = you have everything for it.' end
+        local p = windower.ffxi.get_player() or {}
+        local name, skill
+        for _, c in ipairs(C.CRAFTS) do
+            if c[1] == w.tab then
+                name = c[2]
+                local sk = p.skills and p.skills[c[3]]
+                skill = type(sk) == 'table' and sk.level or sk
+            end
+        end
+        return (name or '') .. (skill and ('  -  your skill ' .. tostring(skill)) or '') ..
+            '\n+ = you have everything. //hy craft <text> searches.'
+    end,
 })
 
 ---------------------------------------------------------------- Emotes window
@@ -5059,6 +5308,468 @@ function G.xp_draw()
     x.text:pos(px, py + 7) x.text:show()
 end
 
+---------------------------------------------------------------- gear sets (Character > Sets)
+-- Save what you wear as a set; click a set to put it all on (from your inventory and
+-- wardrobes). Drag a set onto a hotbar slot, or use //hy gearset <name>.
+C.EQ_SLOT = {main = 0, sub = 1, range = 2, ammo = 3, head = 4, body = 5, hands = 6, legs = 7, feet = 8,
+             neck = 9, waist = 10, left_ear = 11, right_ear = 12, left_ring = 13, right_ring = 14, back = 15}
+C.EQ_BAGS = {0, 8, 10, 11, 12, 13, 14, 15, 16}   -- inventory and wardrobes 1-8
+C.GS_ROWS = 14
+
+function G.gs_list()
+    local who = (windower.ffxi.get_player() or {}).name
+    if not G.gsets or G.gs_who ~= who then G.gsets = G.fload('gearsets') G.gs_who = who end
+    return G.gsets
+end
+
+function G.gs_find(name)
+    for i, e in ipairs(G.gs_list()) do
+        if e.name:lower() == tostring(name):lower() then return e, i end
+    end
+end
+
+function G.gs_save(name)
+    local eq = windower.ffxi.get_items('equipment') or {}
+    local gear = {}
+    for key in pairs(C.EQ_SLOT) do
+        local idx, bag = eq[key], eq[key .. '_bag']
+        if idx and idx > 0 and bag then
+            local it = windower.ffxi.get_items(bag, idx)
+            if it and it.id and it.id > 0 then gear[key] = it.id end
+        end
+    end
+    local p = windower.ffxi.get_player() or {}
+    local list = G.gs_list()
+    if not name or name == '' then
+        local n = 1
+        while G.gs_find((p.main_job or 'Set') .. ' ' .. n) do n = n + 1 end
+        name = (p.main_job or 'Set') .. ' ' .. n
+    end
+    local e = G.gs_find(name)
+    if e then e.gear = gear else list[#list + 1] = {name = name, job = p.main_job, gear = gear} end
+    G.fsave('gearsets', list)
+    msg('Saved gear set "' .. name .. '".')
+    if G.char.open then G.char_draw() end
+end
+
+-- put the set on: find each item in inventory or wardrobes, then one equip-set request
+function G.gs_equip(name)
+    local e = G.gs_find(name)
+    if not e then msg('No gear set named "' .. tostring(name) .. '".') return end
+    local bags = {}
+    for _, b in ipairs(C.EQ_BAGS) do
+        local items = windower.ffxi.get_items(b)
+        if items and items.enabled ~= false then bags[#bags + 1] = {id = b, items = items} end
+    end
+    local used, parts, missing = {}, {}, {}
+    for key, id in pairs(e.gear or {}) do
+        local found
+        for _, b in ipairs(bags) do
+            for idx, it in pairs(b.items) do
+                if type(idx) == 'number' and type(it) == 'table' and it.id == id and not used[b.id .. ':' .. idx]
+                   and (it.status == 0 or it.status == 5) then
+                    found = {bag = b.id, idx = idx}
+                    break
+                end
+            end
+            if found then break end
+        end
+        if found then
+            used[found.bag .. ':' .. found.idx] = true
+            parts[#parts + 1] = string.char(found.idx, C.EQ_SLOT[key], found.bag, 0)
+        else
+            missing[#missing + 1] = res.items[id] and res.items[id].en or ('item ' .. id)
+        end
+    end
+    if #parts > 0 then
+        local body = string.char(#parts, 0, 0, 0) .. table.concat(parts) .. string.rep(string.char(0), (16 - #parts) * 4)
+        windower.packets.inject_outgoing(0x051, string.char(0x51, 0x24, 0, 0) .. body)
+    end
+    if #missing > 0 then msg('Not in inventory or wardrobes: ' .. table.concat(missing, ', ')) end
+end
+
+function G.gs_cmd(args)
+    local sub = args[1] and args[1]:lower()
+    if sub == 'save' then G.gs_save(table.concat(args, ' ', 2))
+    elseif sub == 'delete' then
+        local _, i = G.gs_find(table.concat(args, ' ', 2))
+        if i then table.remove(G.gs_list(), i) G.fsave('gearsets', G.gs_list()) msg('Deleted.') end
+    elseif sub then G.gs_equip(table.concat(args, ' '))
+    else
+        G.char.tab = 'Sets'
+        G.char_open(true)
+    end
+end
+
+-- Sets tab of the Character window
+function G.gs_draw(x, y)
+    local v = G.char
+    local list = G.gs_list()
+    v.gs_save:pos(x, y + 66) v.gs_save:show()
+    for i = 1, C.GS_ROWS do
+        local e = list[i]
+        local r = v.gs_rows[i]
+        if e then
+            local n = 0
+            for _ in pairs(e.gear or {}) do n = n + 1 end
+            r:text(string.format(' %-28s %2d pieces ', e.name:sub(1, 28), n))
+            r:pos(x, y + 100 + (i - 1) * 24) r:show()
+        else
+            r:hide()
+        end
+    end
+    v.body:text(#list == 0 and 'Put on your gear, then press Save.' or
+        'Click: wear it. Right-click: delete.\nDrag onto a hotbar slot to keep it there.')
+    v.body:pos(x, y + 100 + C.GS_ROWS * 24 + 6)
+    v.body:show()
+end
+
+function G.gs_hide()
+    local v = G.char
+    if not v.gs_save then return end
+    v.gs_save:hide()
+    for _, r in ipairs(v.gs_rows) do r:hide() end
+end
+
+function G.gs_mouse(type, x, y)
+    local v = G.char
+    if v.tab ~= 'Sets' then return false end
+    if type == 1 and v.gs_save:hover(x, y) then G.gs_save() return true end
+    local list = G.gs_list()
+    for i = 1, C.GS_ROWS do
+        local e = list[i]
+        if e and v.gs_rows[i]:visible() and v.gs_rows[i]:hover(x, y) then
+            if type == 4 then
+                table.remove(list, i)
+                G.fsave('gearsets', list)
+                G.char_draw()
+            else
+                G.inv.press = {e = {name = e.name}, x = x, y = y, moved = false,
+                               slot = {label = e.name:sub(1, 8), cmd = '//hy gearset ' .. e.name},
+                               click = function() G.gs_equip(e.name) end}
+            end
+            return true
+        end
+    end
+    return false
+end
+
+---------------------------------------------------------------- HUD layouts
+-- Save where every box sits; switch between saved layouts (for example solo / party).
+function G.ly_positions()
+    local out = {}
+    for k, v in pairs(settings) do
+        if type(v) == 'table' and tonumber(v.x) and tonumber(v.y) then
+            out[k] = {x = tonumber(v.x), y = tonumber(v.y)}
+            if v.own ~= nil then out[k].own = v.own end
+        end
+    end
+    return out
+end
+
+function G.ly_cmd(args)
+    local sub = args[1] and args[1]:lower()
+    local all = G.fload('layouts')
+    local name = table.concat(args, ' ', 2)
+    if sub == 'save' then
+        if name == '' then
+            local n = 1
+            while all['Layout ' .. n] do n = n + 1 end
+            name = 'Layout ' .. n
+        end
+        all[name] = G.ly_positions()
+        G.fsave('layouts', all)
+        settings.layout = name config.save(settings)
+        msg('Saved layout "' .. name .. '".')
+    elseif sub == 'delete' then
+        if all[name] then all[name] = nil G.fsave('layouts', all) msg('Deleted "' .. name .. '".') end
+    elseif sub == 'next' or (sub and all[table.concat(args, ' ')]) then
+        local want = sub ~= 'next' and table.concat(args, ' ')
+        if not want then
+            local names = {}
+            for k in pairs(all) do names[#names + 1] = k end
+            table.sort(names)
+            if #names == 0 then msg('No layouts yet. //hy layout save <name>') return end
+            want = names[1]
+            for i, k in ipairs(names) do if k == settings.layout then want = names[i % #names + 1] end end
+        end
+        for k, pos in pairs(all[want]) do
+            if type(settings[k]) == 'table' then
+                settings[k].x, settings[k].y = pos.x, pos.y
+                if pos.own ~= nil then settings[k].own = pos.own end
+            end
+        end
+        settings.layout = want
+        config.save(settings)
+        msg('Layout "' .. want .. '"...')
+        windower.send_command('lua r hydaelyn')
+    else
+        local names = {}
+        for k in pairs(all) do names[#names + 1] = k end
+        table.sort(names)
+        msg('Layouts: ' .. (#names > 0 and table.concat(names, ', ') or 'none') ..
+            '.  //hy layout save <name> | //hy layout <name> | //hy layout next | //hy layout delete <name>')
+    end
+end
+
+---------------------------------------------------------------- your status (buffs with timers)
+-- Your own buffs on one row and debuffs (red border) on the next, with time left
+-- under each. Times come from the game (packet 0x063, type 9). Right-click a buff
+-- to remove it, like FFXIV.
+C.MS_MAX = 32
+-- status ids that count as bad for you (red row)
+C.BAD = {}
+for _, r in ipairs({{0, 31}, {128, 149}, {155, 159}, {167, 168}, {174, 177}, {186, 186}, {189, 189},
+                    {192, 194}, {223, 223}, {259, 259}, {261, 261}, {284, 284}, {404, 404}, {540, 540},
+                    {557, 567}, {572, 572}}) do
+    for id = r[1], r[2] do C.BAD[id] = true end
+end
+for _, id in ipairs({24, 25, 26, 27}) do C.BAD[id] = nil end   -- these are not ailments
+
+G.ms = {icons = {}, frames = {}, times = {}, shown = {}, ends = {}, paths = {}}
+
+-- buff end times from the game: unix seconds for each slot
+function G.ms_packet(data)
+    if #data < 0x48 + 32 * 4 then return end
+    local start_epoch = 1009810800
+    local wrap = 0x100000000 / 60
+    local base = start_epoch + math.floor((os.time() - start_epoch) / wrap) * wrap
+    local list = {}
+    for i = 0, 31 do
+        local id = data:unpack('H', 0x08 + i * 2 + 1)
+        local t = data:unpack('I', 0x48 + i * 4 + 1)
+        if id and id ~= 0xFF and id ~= 0 then
+            local ends = (t and t > 0) and (base + t / 60) or nil
+            if ends and ends < os.time() - 5 then ends = ends + wrap end
+            list[#list + 1] = {id = id, ends = ends}
+        end
+    end
+    G.ms.ends = list
+end
+
+function G.ms_create()
+    local m = G.ms
+    for i = 1, C.MS_MAX do
+        m.icons[i] = images.new({pos = {x = 0, y = 0}, size = {width = 24, height = 24},
+                                 texture = {path = C.ICON_DIR .. 'empty.png', fit = false}, draggable = false})
+        m.frames[i] = images.new({pos = {x = 0, y = 0}, size = {width = 26, height = 26},
+                                  texture = {path = C.ICON_DIR .. 'frame_debuff.png', fit = false}, draggable = false})
+        local t = new_box('', 0)
+        t:bg_alpha(0) t:size(8) t:stroke_width(2) t:stroke_alpha(255)
+        m.times[i] = t
+    end
+    m.handle = new_box('Your status (drag)', 3)
+    m.handle:bg_color(C.col('bg')) m.handle:bg_alpha(215) m.handle:color(255, 225, 130)
+end
+
+-- what to show: game list (with times) checked against your current buffs
+function G.ms_list()
+    local p = windower.ffxi.get_player()
+    if not p then return {} end
+    local have = {}
+    for _, id in ipairs(p.buffs or {}) do
+        if id ~= 255 then have[id] = (have[id] or 0) + 1 end
+    end
+    local out = {}
+    for _, e in ipairs(G.ms.ends) do
+        if (have[e.id] or 0) > 0 then
+            have[e.id] = have[e.id] - 1
+            out[#out + 1] = e
+        end
+    end
+    for id, n in pairs(have) do
+        for _ = 1, n do out[#out + 1] = {id = id} end
+    end
+    if G.moving and #out == 0 then out = {{id = 33, ends = os.time() + 150}, {id = 43}, {id = 4, ends = os.time() + 20}} end
+    return out
+end
+
+function G.ms_draw()
+    local m = G.ms
+    if not m.icons[1] then return end
+    local on = settings.my_status and visible
+    local list = on and G.ms_list() or {}
+    local good, bad = {}, {}
+    for _, e in ipairs(list) do
+        if C.BAD[e.id] then bad[#bad + 1] = e else good[#good + 1] = e end
+    end
+    local x0, y0 = settings.mystat.x, settings.mystat.y
+    local now = os.time()
+    local n = 0
+    local function put(e, col, row)
+        n = n + 1
+        if n > C.MS_MAX then return end
+        local path = game_icon('buff', e.id)
+        local x, y = x0 + col * 27, y0 + row * 40
+        path = path or (C.ICON_DIR .. 'empty.png')
+        if m.paths[n] ~= path then m.icons[n]:path(path) m.paths[n] = path end
+        m.icons[n]:pos(x, y) m.icons[n]:show()
+        if C.BAD[e.id] then m.frames[n]:pos(x - 1, y - 1) m.frames[n]:show() else m.frames[n]:hide() end
+        local left = e.ends and (e.ends - now)
+        if left and left > 0 and left < 36000 then
+            local txt = left >= 3600 and (math.floor(left / 3600) .. 'h')
+                     or left >= 60 and (math.floor(left / 60) .. 'm') or tostring(math.floor(left))
+            m.times[n]:text(txt)
+            m.times[n]:color(left <= 15 and 255 or 255, left <= 15 and 120 or 255, left <= 15 and 120 or 255)
+            m.times[n]:pos(x + 3, y + 24) m.times[n]:show()
+        else
+            m.times[n]:hide()
+        end
+        m.shown[n] = e
+    end
+    for i, e in ipairs(good) do put(e, (i - 1) % 16, math.floor((i - 1) / 16)) end
+    local brow = math.ceil(#good / 16)
+    for i, e in ipairs(bad) do put(e, (i - 1) % 16, brow + math.floor((i - 1) / 16)) end
+    for i = n + 1, C.MS_MAX do
+        m.icons[i]:hide() m.frames[i]:hide() m.times[i]:hide() m.shown[i] = nil
+    end
+    if on and G.moving then m.handle:pos(x0, y0 - 22) m.handle:show() else m.handle:hide() end
+end
+
+-- index of the icon under the mouse
+function G.ms_at(x, y)
+    if not settings.my_status then return nil end
+    for i = 1, C.MS_MAX do
+        if G.ms.shown[i] and G.ms.icons[i]:visible() and G.ms.icons[i]:hover(x, y) then return i end
+    end
+end
+
+function G.ms_tip(x, y)
+    local i = G.ms_at(x, y)
+    if not i then return nil end
+    local e = G.ms.shown[i]
+    local b = res.buffs[e.id]
+    local text = b and b.en or ('Status ' .. e.id)
+    local left = e.ends and (e.ends - os.time())
+    if left and left > 0 then text = text .. string.format('\n%d:%02d left', math.floor(left / 60), left % 60) end
+    if not C.BAD[e.id] then text = text .. '\nRight-click to remove' end
+    return text
+end
+
+-- right-click a buff: ask the game to remove it (same as the Cancel plugin)
+function G.ms_cancel(x, y)
+    local i = G.ms_at(x, y)
+    if not i then return false end
+    local e = G.ms.shown[i]
+    if C.BAD[e.id] then return true end
+    local ok = pcall(function()
+        packets.inject(packets.new('outgoing', 0x0F1, {['Buff'] = e.id}))
+    end)
+    if not ok then msg('Could not remove that buff.') end
+    return true
+end
+
+---------------------------------------------------------------- pet bar
+-- Shows only while you have a pet out: its name and HP, then your pet commands.
+C.PB_MAX, C.PB_SIZE, C.PB_STEP = 12, 32, 36
+
+G.pb = {icons = {}, names = {}, rc = {}, acts = {}, paths = {}}
+
+function G.pb_create()
+    local b = G.pb
+    b.title = new_box('', 2)
+    b.title:bg_alpha(0) b.title:size(10) b.title:bold(true) b.title:stroke_width(2) b.title:stroke_alpha(255)
+    b.title:color(150, 230, 150)
+    b.hpbg = images.new({pos = {x = 0, y = 0}, size = {width = 120, height = 6},
+                         texture = {path = C.ICON_DIR .. 'white.png', fit = false}, draggable = false})
+    b.hpbg:color(15, 15, 22) b.hpbg:alpha(210)
+    b.hp = images.new({pos = {x = 0, y = 0}, size = {width = 1, height = 4},
+                       texture = {path = C.ICON_DIR .. 'white.png', fit = false}, draggable = false})
+    b.hp:color(110, 210, 110)
+    for i = 1, C.PB_MAX do
+        b.icons[i] = images.new({pos = {x = 0, y = 0}, size = {width = C.PB_SIZE, height = C.PB_SIZE},
+                                 texture = {path = C.ICON_DIR .. 'empty.png', fit = false}, draggable = false})
+        local n = new_box('', 0)
+        n:bg_alpha(0) n:size(7) n:stroke_width(2) n:stroke_alpha(255)
+        b.names[i] = n
+        local r = new_box('', 0)
+        r:bg_alpha(0) r:size(10) r:bold(true) r:stroke_width(2) r:stroke_alpha(255)
+        b.rc[i] = r
+    end
+end
+
+-- pet commands you know right now
+function G.pb_actions()
+    local out = {}
+    local known = (windower.ffxi.get_abilities() or {}).job_abilities or {}
+    for _, id in ipairs(known) do
+        local a = res.job_abilities[id]
+        if a and a.type == 'PetCommand' then
+            local tgt = (a.targets and a.targets.Enemy) and '<t>' or '<me>'
+            out[#out + 1] = {name = a.en, recast = a.recast_id, cmd = '/pet "' .. a.en .. '" ' .. tgt}
+        end
+    end
+    table.sort(out, function(p, q) return p.name < q.name end)
+    return out
+end
+
+function G.pb_draw()
+    local b = G.pb
+    if not b.title then return end
+    local pet = settings.pet_bar and visible and windower.ffxi.get_mob_by_target('pet')
+    if not pet and G.moving and settings.pet_bar and visible then pet = {name = 'Pet bar (drag name)', hpp = 80} end
+    local acts = pet and G.pb_actions() or {}
+    if pet and #acts == 0 and G.moving then acts = {{name = 'Fight', cmd = '/pet "Fight" <t>'}, {name = 'Heel', cmd = '/pet "Heel" <me>'}} end
+    if not pet then
+        b.title:hide() b.hpbg:hide() b.hp:hide()
+        for i = 1, C.PB_MAX do b.icons[i]:hide() b.names[i]:hide() b.rc[i]:hide() end
+        b.acts = {}
+        return
+    end
+    local x, y = settings.petbar.x, settings.petbar.y
+    b.title:text(pet.name or 'Pet') b.title:pos(x, y) b.title:show()
+    local hpp = pet.hpp or 0
+    b.hpbg:pos(x, y + 18) b.hpbg:show()
+    b.hp:size(math.max(1, math.floor(118 * hpp / 100)), 4) b.hp:pos(x + 1, y + 19) b.hp:show()
+    if hpp > 50 then b.hp:color(110, 210, 110) elseif hpp > 25 then b.hp:color(235, 200, 80) else b.hp:color(230, 80, 80) end
+    local recasts = windower.ffxi.get_ability_recasts() or {}
+    b.acts = acts
+    for i = 1, C.PB_MAX do
+        local a = acts[i]
+        if a then
+            local ix = x + (i - 1) * C.PB_STEP
+            local iy = y + 28
+            local path = icon_for({cmd = a.cmd})
+            if b.paths[i] ~= path then b.icons[i]:path(path) b.paths[i] = path end
+            b.icons[i]:pos(ix, iy)
+            local left = a.recast and recasts[a.recast] or 0
+            b.icons[i]:alpha(left > 0 and 110 or 255)
+            b.icons[i]:show()
+            b.names[i]:text(a.name:sub(1, 7)) b.names[i]:pos(ix, iy + C.PB_SIZE) b.names[i]:show()
+            if left > 0 then
+                b.rc[i]:text(left >= 60 and (math.floor(left / 60) .. 'm') or tostring(math.ceil(left)))
+                b.rc[i]:pos(ix + 6, iy + 8) b.rc[i]:show()
+            else
+                b.rc[i]:hide()
+            end
+        else
+            b.icons[i]:hide() b.names[i]:hide() b.rc[i]:hide()
+        end
+    end
+end
+
+function G.pb_at(x, y)
+    for i, a in ipairs(G.pb.acts) do
+        if G.pb.icons[i]:visible() and G.pb.icons[i]:hover(x, y) then return i, a end
+    end
+end
+
+function G.pb_tip(x, y)
+    local _, a = G.pb_at(x, y)
+    return a and (a.name .. '\nPet command') or nil
+end
+
+-- click a command: use it; drag it: put it on a hotbar
+function G.pb_press(x, y)
+    if G.pb.title:visible() and G.pb.title:hover(x, y) and (G.moving or not settings.locked) then return 'move' end
+    local _, a = G.pb_at(x, y)
+    if not a then return false end
+    G.inv.press = {e = {name = a.name}, x = x, y = y, moved = false,
+                   slot = {label = a.name:sub(1, 8), cmd = a.cmd},
+                   click = function() C.run(a.cmd) end}
+    return true
+end
+
 ---------------------------------------------------------------- menu bar (like FFXIV's main menu)
 -- A row of buttons that open Hydaelyn's windows. Click to open, hover for the name
 -- and key, drag a button onto a hotbar slot to keep it there.
@@ -5071,6 +5782,7 @@ C.MENU = {
     {name = 'Timers',      short = 'Timers',   icon = 'timers',    cmd = '//hy timers',   src = 'timers'},
     {name = 'Currency',    short = 'Currency', icon = 'currency',  cmd = '//hy currency', src = 'currency'},
     {name = 'Emotes',      short = 'Emotes',   icon = 'emotes',    cmd = '//hy emotes',   src = 'emotes'},
+    {name = 'Crafting Log', short = 'Crafting', icon = 'crafting', cmd = '//hy craft',    src = 'crafting'},
     {name = 'Editor',      short = 'Editor',   icon = 'editor',    cmd = '//hy edit',     src = 'editor'},
     {name = 'Options',     short = 'Options',  icon = 'options',   cmd = '//hy options',  src = 'options'},
 }
@@ -5204,6 +5916,8 @@ C.WIN_HELP = {
         'Gear: hover a slot for the item and where it is kept.',
         'Stats: your stats with the bonus from gear.',
         'Jobs: every job level (> main, + support).',
+        'Sets: Save what you wear, click a set to wear it.',
+        '      Drag a set onto a hotbar slot.',
         'Stats fill in after you zone once.',
     },
     mount = {
@@ -5231,11 +5945,22 @@ C.WIN_HELP = {
         '        //hy alarm in 10m <text>  (once)',
         '        //hy alarm vana 06:00 <text>',
         'Right-click an alarm to delete it.',
+        'Checklist: //hy todo daily <text>, //hy todo weekly <text>',
+        '           click to tick, right-click to delete.',
+        '           Ticks clear at the daily or weekly reset.',
     },
     currency = {
         'Currency',
         'Gil and every point currency you have.',
         'It asks the game for your points when it opens.',
+    },
+    craft = {
+        'Crafting Log',
+        'Tabs: WW Wood, SMT Smith, GSM Gold, CLT Cloth,',
+        '      LTH Leather, BON Bone, ALC Alchemy, CUL Cooking.',
+        'Recipes are sorted by level. + = you have it all.',
+        'Click a recipe for its crystal and ingredients.',
+        '//hy craft <text> searches every craft.',
     },
     emotes = {
         'Emotes',
@@ -5317,7 +6042,7 @@ local ghost = nil                          -- label that follows the mouse while
 
 ---------------------------------------------------------------- window layers
 -- the window you open or click comes to the front
-LAYER.order = {'editor', 'options', 'items', 'char', 'mount', 'journal', 'timers', 'currency', 'emotes'}   -- last = front
+LAYER.order = {'editor', 'options', 'items', 'char', 'mount', 'journal', 'timers', 'currency', 'emotes', 'craft'}   -- last = front
 LAYER.objs = {}
 LAYER.wins = {
     editor  = {create = create_editor,  show = editor_show,  draw = draw_editor,
@@ -5333,7 +6058,7 @@ LAYER.wins = {
     journal = {create = G.jr_create,    show = G.jr_show,    draw = G.jr_draw,
                is_open = function() return G.jr.open end, panel = function() return G.jr.panel end},
 }
-for _, n in ipairs({'timers', 'currency', 'emotes'}) do
+for _, n in ipairs({'timers', 'currency', 'emotes', 'craft'}) do
     local w = G.lw[n]
     LAYER.wins[n] = {create = function() G.lw_create(w) end, show = function(on) G.lw_show(w, on) end,
                      draw = function() G.lw_draw(w) end, is_open = function() return w.open end,
@@ -5375,7 +6100,8 @@ end
 
 -- each open window's box on screen (panel = 400x520, drawn 10px up-left of its spot)
 LAYER.pos = {editor = 'editor', options = 'options', items = 'items', char = 'charwin', mount = 'mountwin',
-             journal = 'journalwin', timers = 'timerswin', currency = 'currencywin', emotes = 'emoteswin'}
+             journal = 'journalwin', timers = 'timerswin', currency = 'currencywin', emotes = 'emoteswin',
+             craft = 'craftwin'}
 function LAYER.occlude()
     local ok, err = pcall(LAYER.occlude_now)
     if not ok and not LAYER.warned then
@@ -5526,7 +6252,7 @@ local function update_tip(x, y)
             return
         end
     end
-    local stext = status_tip(x, y) or G.char_tip(x, y)
+    local stext = status_tip(x, y) or G.char_tip(x, y) or G.ms_tip(x, y) or G.pb_tip(x, y)
     if stext then
         tip:text(stext)
         tip:pos(x + 16, y - 36)
@@ -5591,6 +6317,12 @@ windower.register_event('mouse', function(type, x, y, delta, blocked)
                 local key = drag.win.spec.pos
                 settings[key].x, settings[key].y = x - drag.dx, y - drag.dy
                 G.lw_draw(drag.win)
+            elseif drag.kind == 'petbar' then
+                settings.petbar.x, settings.petbar.y = x - drag.dx, y - drag.dy
+                G.pb_draw()
+            elseif drag.kind == 'mystat' then
+                settings.mystat.x, settings.mystat.y = x - drag.dx, y - drag.dy
+                G.ms_draw()
             elseif drag.kind == 'menubar' then
                 settings.menubar.x, settings.menubar.y = x - drag.dx, y - drag.dy
                 G.mb_draw()
@@ -5711,6 +6443,18 @@ windower.register_event('mouse', function(type, x, y, delta, blocked)
     end
     if type == 1 and G.help_click(x, y) then swallow_up = true return true end
     if type == 1 then
+        local pp = G.pb_press(x, y)
+        if pp == 'move' then
+            drag = {kind = 'petbar', dx = x - settings.petbar.x, dy = y - settings.petbar.y}
+            return true
+        elseif pp then
+            swallow_up = true
+            return true
+        end
+        if G.moving and G.ms.handle:visible() and G.ms.handle:hover(x, y) then
+            drag = {kind = 'mystat', dx = x - settings.mystat.x, dy = y - settings.mystat.y}
+            return true
+        end
         local mp = G.mb_press(x, y)
         if mp == 'move' then
             drag = {kind = 'menubar', dx = x - settings.menubar.x, dy = y - settings.menubar.y}
@@ -5830,6 +6574,9 @@ windower.register_event('mouse', function(type, x, y, delta, blocked)
 
     if type ~= 1 and type ~= 4 then return end
     local right = type == 4
+
+    -- right-click one of your buffs: remove it
+    if right and G.ms_cancel(x, y) then swallow_up = true return true end
 
     -- right-click the effects handle: put the icons back under the target bar
     if right and G.moving and tgt.ehandle:visible() and tgt.ehandle:hover(x, y) then
@@ -6111,6 +6858,10 @@ end)
 
 ---------------------------------------------------------------- commands
 C.HELP = {
+    '//hy gearset save [name] | //hy gearset <name> - save or wear a gear set',
+    '//hy layout save <name> | //hy layout <name> | //hy layout next - box layouts',
+    '//hy todo daily|weekly <text> - add to your checklist (Timers window)',
+    '//hy craft [text] - crafting log, or search recipes',
     '//hy edit  - open or close the editor (drag actions onto slots, drag slots to swap)',
     '//hy options  - keys, bars, targeting and extras in one window (or press O)',
     '//hy focus  - focus your target (F) | //hy hideui  - hide everything (Scroll Lock)',
@@ -6172,8 +6923,24 @@ windower.register_event('addon command', function(cmd, ...)
     elseif cmd == 'timers' or cmd == 'currency' or cmd == 'emotes' then
         local w = G.lw[cmd]
         G.lw_open(w, not w.open)
+    elseif cmd == 'craft' or cmd == 'crafting' then
+        local w = G.lw.craft
+        if #args > 0 then
+            w.filter, w.sel = table.concat(args, ' '), nil
+            if w.open then w.scroll = 0 G.lw_draw(w) else G.lw_open(w, true) end
+        else
+            w.filter = nil
+            G.lw_open(w, not w.open)
+        end
     elseif cmd == 'alarm' then
         G.al_add(args)
+    elseif cmd == 'todo' or cmd == 'checklist' then
+        if #args > 0 then G.ck_add(args)
+        else G.lw.timers.tab = 'Checklist' G.lw_open(G.lw.timers, not G.lw.timers.open) end
+    elseif cmd == 'gearset' or cmd == 'gs' then
+        G.gs_cmd(args)
+    elseif cmd == 'layout' then
+        G.ly_cmd(args)
     elseif cmd == 'countdown' or cmd == 'cd' then
         local party = false
         for _, a in ipairs(args) do if a:lower() == 'party' or a:lower() == 'p' then party = true end end
@@ -6480,6 +7247,7 @@ end)
 windower.register_event('incoming chunk', function(id, data)
     if id == 0x056 then pcall(G.jr_packet, data) end
     if id == 0x061 or id == 0x063 or id == 0x02D then pcall(G.xp_packet, id, data) end
+    if id == 0x063 and data:byte(5) == 0x09 then pcall(G.ms_packet, data) end
     if id == 0x113 or id == 0x118 then pcall(G.cur_packet, id, data) end
     if id == 0x061 then
         G.char_stats(data)
@@ -6613,6 +7381,7 @@ local function loop()
         update_focus()
         if loop_n % 6 == 0 then update_enemies() end
         if loop_n % 10 == 0 then G.update_gauge() G.update_cd() end
+        if loop_n % 4 == 0 then pcall(G.ms_draw) pcall(G.pb_draw) end
         LAYER.occlude()
         if G.inv.open and loop_n % 60 == 0 then G.inv_build() G.inv_draw() end
         if G.char.open and loop_n % 20 == 0 then G.char_draw() end
@@ -6639,6 +7408,8 @@ windower.register_event('load', function()
     G.rd_create()
     G.xp_create()
     G.mb_create()
+    G.ms_create()
+    G.pb_create()
     G.jr_load()
     for _, name in ipairs(LAYER.order) do
         local w = LAYER.wins[name]

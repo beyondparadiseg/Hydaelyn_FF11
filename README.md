@@ -1,4 +1,4 @@
-# Hydaelyn v3.17.4
+# Hydaelyn v3.18.0
 
 FFXIV-style hotbars, Tab targeting and combat UI for Windower 4. By Rain. (Formerly TabBar. `//tb` still works as a short command.)
 
@@ -77,6 +77,7 @@ Own bars per sub job (Options > Bars, on by default): the first time you play a 
 - **Gear**: your 16 equipment slots with item icons, like FFXIV. Hover a slot for the item, the bag it's in and its description. The middle shows job, levels, item level, HP/MP/TP, attack and defense.
 - **Stats**: STR to CHR with the gear bonus, attack, defense and resistances. Stats fill in after your next zone or job change.
 - **Jobs**: every job's level. `>` marks your main job, `+` your support job.
+- **Sets**: gear sets. Press **Save what I wear**, then click a set to put it all on (from your inventory and wardrobes). Right-click deletes. Drag a set onto a hotbar slot, or use `//hy gearset <name>`.
 - FFXI doesn't let addons draw your 3D character, so there's no model preview.
 - `//hy char` also opens it. Drag the title to move it.
 
@@ -110,6 +111,10 @@ A thin bar like FFXIV's: EXP to next level below 99; at 99 it shows Limit Points
 ## Timers (`//hy timers`)
 - **Times**: Vana'diel time, day and moon, and countdowns to the daily reset (Japan midnight) and the weekly reset (Monday, Japan time: RoE weekly, Sparks and Accolade limits, Conquest tally).
 - **Alarms**: `//hy alarm 20:00 Check the AH` (your clock, every day), `//hy alarm in 10m Boat` (once), `//hy alarm vana 06:00 Shop opens` (Vana'diel time, every day). When one goes off you get a chime, a chat line and a big message. Right-click one in the list to delete it, or `//hy alarm clear`.
+- **Checklist**: your own daily and weekly to-dos. `//hy todo daily Login points`, `//hy todo weekly Ambuscade`. Click to tick, right-click to delete. Ticks clear at the daily or weekly reset.
+
+## Crafting log (`//hy craft`)
+Every recipe by craft (WW, SMT, GSM, CLT, LTH, BON, ALC, CUL) and level. `+` means you have everything for it. Click a recipe for its crystal and ingredients, with how many you have. `//hy craft <text>` searches every craft; right-click clears the search. Recipe data comes from LandSandBoat.
 
 ## Currency (`//hy currency`)
 Gil and every point currency the game sends (Sparks, Accolades, Conquest Points, Bayld and more). Only ones you have show.
@@ -124,10 +129,13 @@ Click to emote with no chat text, right-click for the normal emote with text, or
 - Name colored like FFXIV: yellow unclaimed, red yours or your party's, purple someone else's.
 - HP, distance (green melee, yellow spells, red too far), who claimed it, who it's attacking.
 - What it's casting or readying, with a progress bar.
+- Target of target: `> Name 82%` shows who it's attacking and their HP.
 - Debuffs (red border) and the mob's own buffs (gold border), with timers. Hover an icon for its name.
 
 ## Other boxes
 - **Cast bar**: your spell and time left.
+- **Your status**: your buffs, then your debuffs (red border), with time left under each. Hover for the name; right-click a buff to remove it.
+- **Pet bar**: shows only with a pet out. Pet name and HP, then your pet commands. Click to use, drag one onto a hotbar slot.
 - **Enemy list**: mobs fighting your party, nearest first. Left marker: red = on you, yellow = on a party member, gray = no one. Click to target.
 - **Focus bar**: name, HP and distance of your focus target.
 - **Job gauge**: Finishing Moves, COR roll, Stratagems, runes, shadows, pet HP and more. Shows your SP ability timer and "SP READY".
@@ -137,7 +145,7 @@ Click to emote with no chat text, right-click for the normal emote with text, or
 - Everything hides while zoning and in cutscenes.
 
 ## Menu bar
-A row of buttons (like FFXIV's main menu) for Character, Journal, Item Search, Mounts, My map, Timers, Currency, Emotes, Editor and Options.
+A row of buttons (like FFXIV's main menu) for Character, Journal, Item Search, Mounts, My map, Timers, Currency, Emotes, Crafting Log, Editor and Options.
 - Click a button to open that window. Hover to see its name and key.
 - Drag a button onto a hotbar slot to keep it there. The Editor's Basic tab has them too ("Open Journal"...).
 - Move it by its `::` grip (or in Move mode). Turn it off in Options > Extras > Menu bar.
@@ -148,6 +156,8 @@ Every window has a **?** next to its **X**. Click it for a short guide beside th
 ## Moving things
 Windows stack like FFXIV: the one you open or click comes to the front.
 `//hy move` (or Options > Extras > Move boxes) shows every box. Drag each by its title, name or `::` grip. Run it again to finish. The gold "Effects" tab moves the debuff and buff icons away from the target bar; right-click it to put them back.
+
+**Layouts**: save where everything sits and switch between setups (solo, party...). Options > Extras > Save layout / Switch layout, or `//hy layout save <name>`, `//hy layout <name>`, `//hy layout next`.
 
 ## Options (O)
 - **Keys**: click an action, press its new key. Right-click removes the key.
@@ -181,3 +191,6 @@ Order: your PNG in `icons/custom/` > FFXI's own icon > built-in icon.
 - `//hy esc on|off` / `//hy tabunlock on|off`
 - `//hy icons|names|gameicons on|off` / `//hy iconsize <px>` / `//hy namesize <n>` / `//hy iconlist`
 - `//hy bags` / `//hy which` / `//hy new [char]` / `//hy reload`
+- `//hy gearset save [name]` / `//hy gearset <name>` / `//hy gearset delete <name>`
+- `//hy layout save <name>` / `//hy layout <name>` / `//hy layout next` / `//hy layout delete <name>`
+- `//hy todo daily|weekly <text>` / `//hy craft [text]`
