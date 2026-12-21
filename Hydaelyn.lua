@@ -1,6 +1,6 @@
 _addon.name = 'Hydaelyn'
 _addon.author = 'Rain'
-_addon.version = '3.18.0'
+_addon.version = '3.18.1'
 _addon.commands = {'hydaelyn', 'hy', 'tb'}
 
 -- FFXIV-style hotbars, Tab targeting and cast bar for Windower 4.
@@ -6862,6 +6862,7 @@ C.HELP = {
     '//hy layout save <name> | //hy layout <name> | //hy layout next - box layouts',
     '//hy todo daily|weekly <text> - add to your checklist (Timers window)',
     '//hy craft [text] - crafting log, or search recipes',
+    '//hy fit - pull boxes that are off the screen back into view',
     '//hy edit  - open or close the editor (drag actions onto slots, drag slots to swap)',
     '//hy options  - keys, bars, targeting and extras in one window (or press O)',
     '//hy focus  - focus your target (F) | //hy hideui  - hide everything (Scroll Lock)',
@@ -6941,6 +6942,8 @@ windower.register_event('addon command', function(cmd, ...)
         G.gs_cmd(args)
     elseif cmd == 'layout' then
         G.ly_cmd(args)
+    elseif cmd == 'fit' then
+        if G.fit_screen(true) > 0 then windower.send_command('lua r hydaelyn') end
     elseif cmd == 'countdown' or cmd == 'cd' then
         local party = false
         for _, a in ipairs(args) do if a:lower() == 'party' or a:lower() == 'p' then party = true end end
@@ -7395,7 +7398,32 @@ local function loop()
     coroutine.schedule(loop, 0.05)
 end
 
+-- pull any box that is off the edge of this screen back into view
+-- (settings made on a bigger screen, or defaults made for 1920x1080)
+function G.fit_screen(say)
+    local ws = windower.get_windower_settings and windower.get_windower_settings()
+    if not ws then return 0 end
+    local w, h = ws.ui_x_res or ws.x_res or 1920, ws.ui_y_res or ws.y_res or 1080
+    local moved = 0
+    for k, v in pairs(settings) do
+        if type(v) == 'table' and tonumber(v.x) and tonumber(v.y) then
+            local x, y = tonumber(v.x), tonumber(v.y)
+            local nx = math.max(0, math.min(x, w - 120))
+            local ny = math.max(0, math.min(y, h - 50))
+            if nx ~= x or ny ~= y then v.x, v.y = nx, ny moved = moved + 1 end
+        end
+    end
+    if moved > 0 then
+        config.save(settings)
+        msg(string.format('Moved %d box(es) onto your %dx%d screen. //hy move to place them.', moved, w, h))
+    elseif say then
+        msg('Everything is already on screen.')
+    end
+    return moved
+end
+
 windower.register_event('load', function()
+    G.fit_screen()
     if not settings.moved_v14 then
         settings.bar1.x, settings.bar1.y = settings.pos.x, settings.pos.y
         settings.bar2.x, settings.bar2.y = settings.pos.x, settings.pos.y - 48
@@ -7447,6 +7475,7 @@ windower.register_event('login', function()
         G.jr.story, G.jr.cur, G.jr.done = {}, {}, {}
         G.jr_load()
         G.jr_trk_draw()
+        if G.fit_screen() > 0 then windower.send_command('lua r hydaelyn') end
     end, 3)
 end)
 

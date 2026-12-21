@@ -1,4 +1,4 @@
-# Hydaelyn v3.18.0
+# Hydaelyn v3.18.1
 
 FFXIV-style hotbars, Tab targeting and combat UI for Windower 4. By Rain. (Formerly TabBar. `//tb` still works as a short command.)
 
@@ -194,3 +194,4 @@ Order: your PNG in `icons/custom/` > FFXI's own icon > built-in icon.
 - `//hy gearset save [name]` / `//hy gearset <name>` / `//hy gearset delete <name>`
 - `//hy layout save <name>` / `//hy layout <name>` / `//hy layout next` / `//hy layout delete <name>`
 - `//hy todo daily|weekly <text>` / `//hy craft [text]`
+- `//hy fit` - pull boxes that are off the screen back into view (also done on load)
